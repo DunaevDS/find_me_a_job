@@ -1,0 +1,22 @@
+{
+  "search": {"maxPagesDefault": 2},
+  "listing": {"path": "/", "queryParameter": "search"},
+  "allowedHosts": ["hirehi.ru"],
+  "vacancyPathRegex": "/[^/]+/[^/]+-(\\d+)/?",
+  "cardSelector": "div.job-card-shell[data-id]",
+  "anchorSelector": "a.job-card[href]",
+  "selectors": {"levels": ".job-tag.job-level", "emptyMessage": ".no-results-message:not(.saved-filters-empty)"},
+  "emptyDescriptionPrefix": "0 вакансий по запросу",
+  "emptyMessagePrefix": "Вакансии не найдены",
+  "noSalaryText": "не указана",
+  "fields": {
+    "href": {"attribute": "href"},
+    "id": {"attribute": "data-id"},
+    "anchorId": {"attribute": "data-id"},
+    "title": ".job-title",
+    "company": [{"selector": ".job-company-name-text", "attribute": "title"}, ".job-company-name-text"],
+    "salary": ".job-salary-value",
+    "published": {"selector": ".job-published-date[data-date]", "attribute": "data-date"},
+    "description": {"selector": "meta[name=description]", "attribute": "content"}
+  }
+}

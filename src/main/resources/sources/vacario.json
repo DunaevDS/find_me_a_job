@@ -1,0 +1,26 @@
+{
+  "search": {"maxPagesDefault": 2},
+  "listing": {
+    "path": "/api/v1/vacancies/fragment", "replacePath": true, "queryParameter": "q", "includeFirstPage": true,
+    "defaultParameters": {"page_size": 24}
+  },
+  "allowedHosts": ["vacario.ru"],
+  "vacancyPathRegex": "/[a-z0-9-]+/[^/]+-(\\d+)/?",
+  "regex": {"money": "(?iuU)(?:\\d[\\d\\s.,]*(?:тыс\\.?\\s*)?(?:[₽$€£₸]|(?:RUB|USD|EUR|GBP|KZT|руб)\\b)|[₽$€£₸]\\s*\\d)"},
+  "cardSelector": "#results-area .list > a.row",
+  "selectors": {
+    "empty": "#results-area[data-total=0]",
+    "next": "#results-area .pagination a[data-pg-action=next][href]",
+    "tags": ".row-meta .tag:not(.tag-level):not(.tag-relocation)",
+    "salaryTag": ".tag-salary, .salary"
+  },
+  "nonLocations": ["удаленно", "удалённо", "удаленка", "удалёнка", "гибрид", "офис", "релокация", "remote", "hybrid", "office", "onsite", "on-site"],
+  "fields": {
+    "href": {"attribute": "href"},
+    "title": ".row-title",
+    "company": ".row-subtitle",
+    "published": {"selector": "time[datetime]", "attribute": "datetime"},
+    "level": ".tag-level",
+    "totalPages": {"selector": "#results-area[data-total-pages], #results-area [data-total-pages]", "attribute": "data-total-pages"}
+  }
+}

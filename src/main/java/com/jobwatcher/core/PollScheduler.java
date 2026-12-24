@@ -1,0 +1,355 @@
+package com.jobwatcher.core;
+
+import com.jobwatcher.config.AppConfig;
+import com.jobwatcher.config.ConfigLoader;
+import com.jobwatcher.model.StoredVacancy;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+
+public final class PollScheduler implements AutoCloseable {
+    private final Path configPath;
+    private final Consumer<State> update;
+    private final Consumer<String> log;
+    private final PollEngine engine;
+    private final ScheduledExecutorService executor = newExecutor();
+    private volatile boolean closed;
+    private volatile boolean running;
+    // Установка конфига, выбор, override и таймер защищены монитором планировщика.
+    private AppConfig config;
+    private Selection categories = new Selection(null, null);
+    private Selection sources = new Selection(null, null);
+    private Duration intervalOverride;
+    private ScheduledFuture<?> timer;
+    private long timerGeneration;
+    private Instant nextUpdate;
+    // История и статус принадлежат потоку планировщика.
+    private List<StoredVacancy> vacancies = List.of();
+    private Instant lastUpdate;
+    private String status = "Готово";
+
+    public PollScheduler(Path configPath, Consumer<State> update, Consumer<String> log) {
+        this(configPath, update, log, new PollEngine(log));
+    }
+
+    PollScheduler(Path configPath, Consumer<State> update, Consumer<String> log, PollEngine engine) {
+        this.configPath = configPath;
+        this.update = update;
+        this.log = log;
+        this.engine = engine;
+    }
+
+    private static ScheduledExecutorService newExecutor() {
+        var executor = new ScheduledThreadPoolExecutor(1, r -> {
+            var thread = new Thread(r, "jobwatcher-poll");
+            thread.setDaemon(true);
+            return thread;
+        });
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
+
+    public void start() { submit(this::initialize); }
+
+    private void initialize() {
+        try {
+            boolean missing = Files.notExists(configPath);
+            String warning = reload();
+            vacancies = PollEngine.store(config).load();
+            if (!missing && config.runOnStart() && reserveRun()) {
+                cycle(false, warning);
+            } else {
+                scheduleIfIdle();
+                emit(warning == null ? "Готово" : warning);
+            }
+        } catch (IOException | RuntimeException ex) {
+            if (closed) return;
+            error("Не удалось загрузить сохранённые данные", ex);
+            scheduleIfIdle();
+            emit("Ошибка загрузки: " + ex.getMessage());
+        }
+    }
+
+    public void refreshNow() {
+        if (closed) return;
+        if (!reserveRun()) {
+            if (!closed) log.accept("Опрос уже выполняется; повторный запуск пропущен");
+            return;
+        }
+        submit(this::cycle);
+    }
+
+    public void setActiveSelection(Set<String> categories, Set<String> sources) {
+        String selection;
+        synchronized (this) {
+            if (closed) return;
+            this.categories = this.categories.select(categories);
+            this.sources = this.sources.select(sources);
+            selection = "Категории опроса: " + this.categories.describe()
+                    + "; источники: " + this.sources.describe();
+        }
+        log.accept(selection);
+        submit(() -> emit(status));
+    }
+
+    public void setIntervalOverride(Duration override) {
+        boolean replan;
+        boolean duringRun;
+        Duration configInterval;
+        synchronized (this) {
+            if (closed) return;
+            if (override != null) {
+                if (override.isZero() || override.isNegative()) {
+                    throw new IllegalArgumentException("Интервал должен быть больше нуля");
+                }
+                override.toMillis();
+            }
+            if (Objects.equals(intervalOverride, override)) return;
+            intervalOverride = override;
+            duringRun = running;
+            configInterval = config == null ? null : config.interval();
+            replan = !duringRun && configInterval != null;
+            if (replan) schedule();
+        }
+        String selection = override == null
+                ? "как в конфиге" + (configInterval == null ? "" : " (" + formatInterval(configInterval) + ")")
+                : formatInterval(override);
+        log.accept("Автообновление: " + selection + (duringRun ? " (после текущего цикла)" : ""));
+        if (replan) submit(() -> emit(status));
+    }
+
+    private static String formatInterval(Duration interval) {
+        long hours = interval.toHours();
+        int minutes = interval.toMinutesPart();
+        int seconds = interval.toSecondsPart();
+        var parts = new java.util.StringJoiner(" ");
+        if (hours > 0) parts.add(hours + " ч");
+        if (minutes > 0) parts.add(minutes + " мин");
+        if (seconds > 0 || parts.length() == 0) parts.add(seconds + " с");
+        return parts.toString();
+    }
+
+    public void markViewed(Path expectedDataDir, Collection<String> keys) {
+        if (running) return;
+        Set<String> selectedKeys = Set.copyOf(keys);
+        if (selectedKeys.isEmpty()) return;
+        submit(() -> {
+            if (config == null || running || !config.dataDir().equals(expectedDataDir)) return;
+            try {
+                var result = PollEngine.store(config).markViewedWithResult(selectedKeys);
+                vacancies = result.vacancies();
+                String status = "Отмечено просмотренными: " + result.markedCount();
+                log.accept(status);
+                if (result.csvWarning() != null) log.accept(result.csvWarning());
+                emit(result.csvWarning() == null ? status : status + ". CSV не обновлён");
+            } catch (IOException | RuntimeException ex) {
+                error("Не удалось отметить вакансии", ex);
+                emit("Ошибка сохранения: " + ex.getMessage());
+            }
+        });
+    }
+
+    private void cycle() {
+        cycle(true, null);
+    }
+
+    private void cycle(boolean reloadBeforePoll, String startupWarning) {
+        synchronized (this) {
+            cancelTimer();
+            nextUpdate = null;
+        }
+        String status = "Готово";
+        try {
+            if (closed) return;
+            Path previousDir = config == null ? null : config.dataDir();
+            String warning = reloadBeforePoll ? reload() : startupWarning;
+            if (reloadBeforePoll && !config.dataDir().equals(previousDir)) {
+                vacancies = List.of();
+                vacancies = PollEngine.store(config).load();
+            }
+            Set<String> cycleCategories;
+            Set<String> cycleSources;
+            synchronized (this) {
+                if (closed) return;
+                cycleCategories = categories.active();
+                cycleSources = sources.active();
+            }
+            if (cycleCategories.isEmpty() || cycleSources.isEmpty()) {
+                String reason = cycleCategories.isEmpty()
+                        ? (cycleSources.isEmpty() ? "категории и источники" : "категории") : "источники";
+                status = "Опрос пропущен: не выбраны " + reason;
+                log.accept(status);
+                if (warning != null) status += ". " + warning;
+                return;
+            }
+            emit(warning == null ? "Выполняется опрос…" : warning + " Опрос по сохранённым настройкам…");
+            if (closed) return;
+            var result = engine.poll(config, cycleCategories, cycleSources);
+            vacancies = result.saved().vacancies();
+            lastUpdate = Instant.now();
+            status = result.failed() == 0 ? "Обновлено" : "Обновлено, ошибок запросов: " + result.failed();
+            if (result.saved().csvWarning() != null) status += ". CSV не обновлён";
+            if (warning != null) status += ". " + warning;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            status = "Опрос прерван";
+        } catch (IOException | RuntimeException ex) {
+            error("Сбой цикла", ex);
+            status = "Ошибка: " + ex.getMessage();
+        } finally {
+            synchronized (this) {
+                running = false;
+                scheduleIfIdle();
+            }
+            emit(status);
+        }
+    }
+
+    private String reload() throws IOException {
+        try {
+            if (config != null && Files.notExists(configPath)) {
+                throw new IOException("Файл исчез: " + configPath);
+            }
+            installConfig(ConfigLoader.load(configPath));
+            return null;
+        } catch (IOException | RuntimeException ex) {
+            if (config == null) {
+                installConfig(ConfigLoader.defaults(configPath));
+            }
+            String warning = "Проблема с config.json: " + ex.getMessage();
+            log.accept(warning);
+            return warning;
+        }
+    }
+
+    private void installConfig(AppConfig loaded) {
+        var categoryLabels = loaded.categoryLabels();
+        var sourceLabels = engine.sourceLabels(loaded);
+        synchronized (this) {
+            categories = categories.reload(categoryLabels);
+            sources = sources.reload(sourceLabels);
+            config = loaded;
+        }
+    }
+
+    private synchronized boolean reserveRun() {
+        if (closed || running) return false;
+        running = true;
+        return true;
+    }
+
+    private synchronized void scheduleIfIdle() {
+        if (!closed && !running && config != null) schedule();
+    }
+
+    private void schedule() {
+        cancelTimer();
+        long generation = timerGeneration;
+        Duration delay = effectiveInterval();
+        nextUpdate = Instant.now().plus(delay);
+        timer = executor.schedule(() -> {
+            synchronized (this) {
+                if (generation != timerGeneration || !reserveRun()) return;
+            }
+            cycle();
+        }, Math.max(1, delay.toMillis()), TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelTimer() {
+        timerGeneration++;
+        if (timer != null) timer.cancel(false);
+        timer = null;
+    }
+
+    private Duration effectiveInterval() {
+        return intervalOverride == null ? config.interval() : intervalOverride;
+    }
+
+    private void submit(Runnable task) {
+        if (closed) return;
+        try { executor.execute(task); }
+        catch (RejectedExecutionException ex) { if (!closed) throw ex; }
+    }
+
+    private void emit(String status) {
+        this.status = status;
+        State state;
+        synchronized (this) {
+            if (closed || config == null) return;
+            state = new State(effectiveInterval(), lastUpdate, nextUpdate, config.dataDir(), vacancies, status,
+                    running, categories.labels(), categories.active(), sources.labels(), sources.active(), intervalOverride,
+                    config.ui());
+        }
+        update.accept(state);
+    }
+
+    private void error(String context, Exception ex) { log.accept(context + ": " + ex); }
+
+    @Override public void close() {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            cancelTimer();
+        }
+        executor.shutdownNow();
+        Thread.ofPlatform().name("jobwatcher-shutdown").start(() -> {
+            try {
+                while (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                    log.accept("Ожидание завершения фонового опроса или записи истории");
+                }
+            }
+            catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
+            engine.close();
+        });
+    }
+
+    public record State(Duration interval, Instant lastUpdate, Instant nextUpdate, Path dataDir,
+                        List<StoredVacancy> vacancies, String status, boolean running,
+                        Map<String, String> categoryLabels, Set<String> activeCategoryIds,
+                        Map<String, String> sourceLabels, Set<String> activeSourceIds, Duration intervalOverride,
+                        AppConfig.UiSettings uiSettings) { }
+
+    private record Selection(Map<String, String> labels, Set<String> active) {
+        Selection select(Set<String> requested) {
+            if (labels == null) return new Selection(null, requested == null ? null : Set.copyOf(requested));
+            return new Selection(labels, orderedActive(labels, id -> requested == null || requested.contains(id)));
+        }
+
+        Selection reload(Map<String, String> newLabels) {
+            if (labels == null) return new Selection(newLabels, null).select(active);
+            return new Selection(newLabels, orderedActive(newLabels, id -> !labels.containsKey(id) || active.contains(id)));
+        }
+
+        private static Set<String> orderedActive(Map<String, String> labels, Predicate<String> checked) {
+            var result = new LinkedHashSet<String>();
+            labels.keySet().stream().filter(checked).forEach(result::add);
+            return Collections.unmodifiableSet(result);
+        }
+
+        String describe() {
+            if (active == null) return "все";
+            if (active.isEmpty()) return "нет";
+            if (labels == null) return String.join(", ", active);
+            if (active.size() == labels.size()) return "все";
+            return active.stream().map(labels::get).collect(Collectors.joining(", "));
+        }
+    }
+}

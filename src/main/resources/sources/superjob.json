@@ -1,0 +1,31 @@
+{
+  "search": {
+    "baseUrl": "https://superjob.ru",
+    "path": "/vacancy/search/",
+    "queryParam": "keywords",
+    "pageParam": "page",
+    "firstPage": 1,
+    "maxPagesDefault": 2
+  },
+  "allowedHosts": ["superjob.ru"],
+  "vacancyPathRegex": "/vakansii/[\\p{L}\\p{N}_-]+-(\\d+)\\.html/?",
+  "link": { "nonRegionalSubdomains": ["www"] },
+  "cardSelector": "[class*=f-test-vacancy-item-]",
+  "anchorSelector": "a[href]",
+  "selectors": {
+    "preferredAnchor": "[class~=(?:^|\\s)f-test-link-]",
+    "location": ".f-test-text-vacancy-item-city, .f-test-text-vacancy-item-location, .f-test-text-city, .f-test-text-location, .f-test-text-metro-location, ._3aLuv.LNdVQ"
+  },
+  "location": { "excludedPrefix": "ищем кандидата из:" },
+  "fields": {
+    "link": { "attribute": "href" },
+    "company": ".f-test-text-vacancy-item-company-name",
+    "salary": ".f-test-text-company-item-salary",
+    "details": ".f-test-text-vacancy-item-description, .GTRV4._3aLuv",
+    "publishedAt": { "selector": "time[datetime]", "attribute": "datetime" }
+  },
+  "regex": {
+    "cardClass": "f-test-vacancy-item-(\\d+)",
+    "city": "(?iu)(?<![\\p{L}\\p{N}])%s(?![\\p{L}\\p{N}])"
+  }
+}

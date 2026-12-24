@@ -1,0 +1,821 @@
+package com.jobwatcher.config;
+
+import com.jobwatcher.core.VacancyFilter;
+import com.jobwatcher.model.Vacancy;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ConfigLoaderTest {
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void loadMissingFileCreatesSampleAndThrowsHelpfulException() throws Exception {
+        Path config = tempDir.resolve("nested/dir/config.json");
+        assertFalse(Files.exists(config));
+
+        IOException error = assertThrows(IOException.class, () -> ConfigLoader.load(config));
+
+        assertTrue(Files.isRegularFile(config), "должен быть создан пример конфига");
+        assertTrue(Files.size(config) > 0, "пример конфига не должен быть пустым");
+        String message = error.getMessage();
+        assertNotNull(message);
+        String absolute = config.toAbsolutePath().normalize().toString();
+        assertTrue(message.contains(absolute), "сообщение должно содержать путь к созданному файлу");
+        assertTrue(message.length() > absolute.length() + 10, "сообщение должно содержать подсказку");
+
+        AppConfig loaded = ConfigLoader.load(config);
+        assertEquals(Duration.ofHours(12), loaded.interval());
+        assertTrue(loaded.runOnStart());
+        assertTrue(loaded.queries().isEmpty());
+        assertFalse(loaded.categories().isEmpty());
+        assertTrue(loaded.categories().stream().allMatch(category -> !category.queries().isEmpty()));
+        assertEquals(config.getParent().resolve("data").normalize(), loaded.dataDir());
+    }
+
+    @Test
+    void loadParsesFullConfigAndResolvesRelativeDataDir() throws IOException {
+        Path config = tempDir.resolve("config.json");
+        Files.writeString(config, """
+                {
+                  "interval": "30m",
+                  "intervalMinutes": 5,
+                  "runOnStart": false,
+                  "queries": [{"text": "java", "expandLevels": false}],
+                  "levelWords": ["junior", "middle"],
+                  "sites": [
+                    {"type": "HH", "enabled": true, "url": "https://hh.ru/", "area": "Moscow", "areaId": 1, "maxPages": 3},
+                    {"type": "habr", "enabled": false, "url": "ftp://ignored", "maxPages": 1}
+                  ],
+                  "filters": {"includeKeywords": ["java"], "excludeKeywords": ["intern"], "excludeCompanies": ["Bad"]},
+                  "notifications": {"windowsToast": false},
+                  "userAgent": "TestAgent/1.0",
+                  "storage": {"dataDir": "custom-data"}
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig config1 = ConfigLoader.load(config);
+
+        assertEquals(Duration.ofMinutes(30), config1.interval());
+        assertFalse(config1.runOnStart());
+        assertEquals(List.of(new AppConfig.Query("java", false)), config1.queries());
+        assertEquals(List.of("junior", "middle"), config1.levelWords());
+        assertEquals(2, config1.sites().size());
+
+        AppConfig.Site hh = config1.sites().get(0);
+        assertEquals("hh", hh.type());
+        assertTrue(hh.enabled());
+        assertEquals("https://hh.ru/", hh.url());
+        assertEquals("Moscow", hh.area());
+        assertEquals(Integer.valueOf(1), hh.areaId());
+        assertEquals(3, hh.maxPages());
+
+        AppConfig.Site habr = config1.sites().get(1);
+        assertEquals("habr", habr.type());
+        assertFalse(habr.enabled());
+        assertEquals("ftp://ignored", habr.url());
+        assertNull(habr.area());
+        assertNull(habr.areaId());
+        assertEquals(1, habr.maxPages());
+
+        assertEquals(List.of("java"), config1.filters().includeKeywords());
+        assertEquals(List.of("intern"), config1.filters().excludeKeywords());
+        assertEquals(List.of("Bad"), config1.filters().excludeCompanies());
+        assertFalse(config1.windowsToast());
+        assertEquals("TestAgent/1.0", config1.userAgent());
+        assertEquals(tempDir.resolve("custom-data").toAbsolutePath().normalize(), config1.dataDir());
+    }
+
+    @Test
+    void loadAppliesDefaultsForOptionalSections() throws IOException {
+        Path config = tempDir.resolve("minimal.json");
+        Files.writeString(config, "{\"queries\":[{\"text\":\"java\",\"expandLevels\":true}]}", StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(Duration.ofHours(12), loaded.interval());
+        assertTrue(loaded.runOnStart());
+        assertEquals(List.of(new AppConfig.Query("java", true)), loaded.queries());
+        assertFalse(loaded.levelWords().isEmpty());
+        assertTrue(loaded.sites().isEmpty());
+        assertTrue(loaded.filters().includeKeywords().isEmpty());
+        assertTrue(loaded.filters().excludeKeywords().isEmpty());
+        assertTrue(loaded.filters().excludeCompanies().isEmpty());
+        assertTrue(loaded.windowsToast());
+        assertNotNull(loaded.userAgent());
+        assertFalse(loaded.userAgent().isBlank());
+        assertEquals(tempDir.resolve("data").toAbsolutePath().normalize(), loaded.dataDir());
+    }
+
+    @Test
+    void loadKeepsExplicitEmptyLevelWordsAndDisabledSiteWithoutUrl() throws IOException {
+        Path config = tempDir.resolve("explicit.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "levelWords": [],
+                  "sites": [{"type": "HH", "enabled": false, "maxPages": 1}],
+                  "notifications": {}
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertTrue(loaded.levelWords().isEmpty());
+        assertTrue(loaded.queries().isEmpty());
+        assertEquals(1, loaded.sites().size());
+        AppConfig.Site site = loaded.sites().get(0);
+        assertEquals("hh", site.type());
+        assertFalse(site.enabled());
+        assertNull(site.url());
+        assertEquals(1, site.maxPages());
+        assertTrue(loaded.windowsToast());
+        assertTrue(loaded.runOnStart());
+    }
+
+    @Test
+    void loadRejectsInvalidConfigAsIOException() throws Exception {
+        Path config = tempDir.resolve("bad.json");
+        List<String> invalidConfigs = List.of(
+                "{",
+                "null",
+                "[]",
+                "{\"queries\":[{\"text\":\"   \",\"expandLevels\":true}]}",
+                "{\"interval\":\"soon\"}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"hh\",\"url\":\"ftp://hh.ru\"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\" \"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"hh\",\"url\":\"https://hh.ru/\",\"maxPages\":0}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"hh\",\"url\":\"https://hh.ru/\",\"maxPages\":-1}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"hh\",\"url\":\"https://hh.ru/\",\"maxPages\":51}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"habr\",\"url\":\"https://career.habr.com/\",\"maxPages\":51}]}",
+                "{\"sites\":[{\"type\":\"hirehi\"}]}",
+                "{\"sites\":[{\"type\":\"dreamjob\",\"url\":\"ftp://dreamjob.ru\"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"hh\",\"url\":\"https://hh.ru/\",\"areaId\":0}]}",
+                "{\"queries\":[],\"filters\":{\"includeKeywords\":[\"java\",null]}}",
+                "{\"queries\":[]} trailing"
+        );
+        for (String json : invalidConfigs) {
+            Files.writeString(config, json, StandardCharsets.UTF_8);
+            IOException error = assertThrows(IOException.class, () -> ConfigLoader.load(config), json);
+            assertNotNull(error.getMessage(), json);
+        }
+    }
+
+    @Test
+    void loadAcceptsMaxPagesBoundariesOneAndFifty() throws IOException {
+        Path config = tempDir.resolve("pages.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "sites": [
+                    {"type": "hh", "enabled": true, "url": "https://hh.ru/", "maxPages": 1},
+                    {"type": "habr", "enabled": true, "url": "https://career.habr.com/", "maxPages": 50}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(1, loaded.sites().get(0).maxPages());
+        assertEquals(50, loaded.sites().get(1).maxPages());
+    }
+
+    @Test
+    void loadRejectsMaxPagesOutsideOneToFiftyIncludingDisabledSites() throws IOException {
+        Path config = tempDir.resolve("bad-pages.json");
+        for (int pages : List.of(-5, 0, 51, 100)) {
+            String json = """
+                    {"queries": [], "sites": [
+                      {"type": "hh", "enabled": true, "url": "https://hh.ru/", "maxPages": %d}
+                    ]}
+                    """.formatted(pages);
+            Files.writeString(config, json, StandardCharsets.UTF_8);
+            assertThrows(IOException.class, () -> ConfigLoader.load(config), json);
+
+            String disabledJson = """
+                    {"queries": [], "sites": [
+                      {"type": "hh", "enabled": false, "url": "https://hh.ru/", "maxPages": %d}
+                    ]}
+                    """.formatted(pages);
+            Files.writeString(config, disabledJson, StandardCharsets.UTF_8);
+            assertThrows(IOException.class, () -> ConfigLoader.load(config), disabledJson);
+        }
+    }
+
+    @Test
+    void defaultsExcludeTestingVacanciesByTitle() throws Exception {
+        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+
+        AppConfig.Category java = defaults.categories().stream()
+                .filter(category -> category.id().equals("java")).findFirst().orElseThrow();
+        List<String> exclude = java.excludeKeywords();
+        assertTrue(exclude.containsAll(List.of("qa", "aqa", "qaa", "sdet",
+                "тестировщик", "тестирование", "тестированию")), exclude.toString());
+        assertFalse(VacancyFilter.matches(
+                new Vacancy("hh", "1", "Инженер по автоматизированному тестированию (Java)", "Acme",
+                        "100 000 RUB", "Тюмень", null, "https://hh.ru/vacancy/1", "middle java",
+                        "middle", ""),
+                java, defaults.filters().excludeCompanies()));
+        assertTrue(VacancyFilter.matches(
+                new Vacancy("hh", "2", "Java-разработчик", "Acme",
+                        "100 000 RUB", "Тюмень", null, "https://hh.ru/vacancy/2", "middle java",
+                        "middle", ""),
+                java, defaults.filters().excludeCompanies()));
+    }
+
+    @Test
+    void defaultsContainJavaAndSupportCategoriesWithLegacyCompatibleFilters() throws Exception {
+        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+
+        assertEquals(List.of("java", "support"),
+                defaults.categories().stream().map(AppConfig.Category::id).toList());
+        assertEquals(List.of("java", "support"), List.copyOf(defaults.categoryLabels().keySet()));
+        assertTrue(defaults.categoryLabels().values().stream().noneMatch(String::isBlank));
+
+        AppConfig.Category support = defaults.categories().get(1);
+        assertEquals("support", support.id());
+        assertTrue(support.includeKeywords().contains("*support*"));
+        assertTrue(support.excludeKeywords().containsAll(List.of("l1", "l2", "junior", "intern")));
+        assertFalse(support.queries().isEmpty());
+        assertTrue(support.queries().stream().anyMatch(query -> "L3 support engineer".equals(query.text())));
+
+        assertTrue(defaults.filters().excludeCompanies().isEmpty());
+    }
+
+    @Test
+    void loadParsesCategoriesAndIgnoresLegacyQueriesWhenCategoriesPresent() throws IOException {
+        Path config = tempDir.resolve("categories.json");
+        Files.writeString(config, """
+                {
+                  "queries": [{"text": "legacy", "expandLevels": true}],
+                  "categories": [
+                    {"id": "java", "label": "Java-разработчик",
+                     "queries": [{"text": "middle java", "expandLevels": true}],
+                     "includeKeywords": ["java", "jvm"],
+                     "excludeKeywords": ["intern"]},
+                    {"id": "support", "queries": [{"text": "L3 support", "expandLevels": false}],
+                     "includeKeywords": ["*support*"]},
+                    {"id": "ops", "label": "  Оператор  ",
+                     "queries": [{"text": "operator", "expandLevels": false}],
+                     "includeKeywords": [], "excludeKeywords": []}
+                  ],
+                  "filters": {"excludeCompanies": ["Bad"]}
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertTrue(loaded.queries().isEmpty());
+        assertEquals(3, loaded.categories().size());
+
+        AppConfig.Category java = loaded.categories().get(0);
+        assertEquals("java", java.id());
+        assertEquals("Java-разработчик", java.label());
+        assertEquals(List.of(new AppConfig.Query("middle java", true)), java.queries());
+        assertEquals(List.of("java", "jvm"), java.includeKeywords());
+        assertEquals(List.of("intern"), java.excludeKeywords());
+
+        AppConfig.Category support = loaded.categories().get(1);
+        assertEquals("support", support.id());
+        assertEquals("support", support.label());
+        assertEquals(List.of(new AppConfig.Query("L3 support", false)), support.queries());
+        assertEquals(List.of("*support*"), support.includeKeywords());
+        assertTrue(support.excludeKeywords().isEmpty());
+
+        AppConfig.Category ops = loaded.categories().get(2);
+        assertEquals("ops", ops.id());
+        assertEquals("Оператор", ops.label());
+        assertTrue(ops.includeKeywords().isEmpty());
+
+        var labels = loaded.categoryLabels();
+        assertEquals("Java-разработчик", labels.get("java"));
+        assertEquals("support", labels.get("support"));
+        assertEquals("Оператор", labels.get("ops"));
+        assertEquals(List.of("java", "support", "ops"), List.copyOf(labels.keySet()));
+        assertThrows(UnsupportedOperationException.class, () -> labels.put("new", "New"));
+        assertEquals(List.of("Bad"), loaded.filters().excludeCompanies());
+    }
+
+    @Test
+    void loadCreatesDefaultJavaCategoryFromLegacyFilters() throws IOException {
+        Path config = tempDir.resolve("legacy.json");
+        Files.writeString(config, """
+                {
+                  "queries": [{"text": "java", "expandLevels": false}],
+                  "filters": {"includeKeywords": ["java"], "excludeKeywords": ["intern"],
+                              "excludeCompanies": ["Bad"]}
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(List.of(new AppConfig.Query("java", false)), loaded.queries());
+        assertEquals(1, loaded.categories().size());
+        AppConfig.Category category = loaded.categories().get(0);
+        assertEquals("java", category.id());
+        assertEquals("Java", category.label());
+        assertEquals(List.of(new AppConfig.Query("java", false)), category.queries());
+        assertEquals(List.of("java"), category.includeKeywords());
+        assertEquals(List.of("intern"), category.excludeKeywords());
+        assertEquals(java.util.Map.of("java", "Java"), loaded.categoryLabels());
+    }
+
+    @Test
+    void loadRejectsInvalidCategories() throws IOException {
+        Path config = tempDir.resolve("bad-categories.json");
+        List<String> invalidConfigs = List.of(
+                "{\"categories\":[{\"id\":\"bad-id\",\"queries\":[{\"text\":\"q\"}]}]}",
+                "{\"categories\":[{\"id\":\"java_1\",\"queries\":[{\"text\":\"q\"}]}]}",
+                "{\"categories\":[{\"id\":\"джава\",\"queries\":[{\"text\":\"q\"}]}]}",
+                "{\"categories\":[{\"queries\":[{\"text\":\"q\"}]}]}",
+                "{\"categories\":[{\"id\":\"   \",\"queries\":[{\"text\":\"q\"}]}]}",
+                "{\"categories\":[{\"id\":\"java\",\"queries\":[{\"text\":\"q\"}]},"
+                        + "{\"id\":\"java\",\"queries\":[{\"text\":\"q2\"}]}]}",
+                "{\"categories\":[{\"id\":\"java\",\"queries\":[]}]}",
+                "{\"categories\":[{\"id\":\"java\"}]}",
+                "{\"categories\":[{\"id\":\"java\",\"queries\":[{\"text\":\"   \"}]}]}",
+                "{\"categories\":[{\"id\":\"java\",\"queries\":[null]}]}",
+                "{\"categories\":[{\"id\":\"java\",\"queries\":[{\"text\":\"q\"}],"
+                        + "\"includeKeywords\":[\"java\",null]}]}",
+                "{\"categories\":[null]}"
+        );
+        for (String json : invalidConfigs) {
+            Files.writeString(config, json, StandardCharsets.UTF_8);
+            IOException error = assertThrows(IOException.class, () -> ConfigLoader.load(config), json);
+            assertNotNull(error.getMessage(), json);
+            assertTrue(error.getMessage().contains("Некорректный конфиг"), json);
+        }
+    }
+
+    @Test
+    void loadAcceptsCategoriesWithBoundaryIdsAndMultipleCategories() throws IOException {
+        Path config = tempDir.resolve("category-boundaries.json");
+        Files.writeString(config, """
+                {
+                  "categories": [
+                    {"id": "A1", "queries": [{"text": "q", "expandLevels": false}]},
+                    {"id": "0", "label": "Zero", "queries": [{"text": "z", "expandLevels": false}]}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(2, loaded.categories().size());
+        assertEquals("A1", loaded.categories().get(0).id());
+        assertEquals("0", loaded.categories().get(1).id());
+        assertEquals("Zero", loaded.categories().get(1).label());
+    }
+
+    @Test
+    void loadParsesRegionCityAndTimeoutSecondsForNewSites() throws IOException {
+        Path config = tempDir.resolve("new-sites.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "sites": [
+                    {"type": "trudvsem", "enabled": true, "url": "https://trudvsem.ru/",
+                     "region": " 7200000000000 ", "maxPages": 1, "timeoutSeconds": 90},
+                    {"type": "superjob", "enabled": true, "url": "https://tyumen.superjob.ru/",
+                     "city": " Тюмень ", "maxPages": 2},
+                    {"type": "zarplata", "enabled": true, "url": "https://tyumen.zarplata.ru/"},
+                    {"type": "gorodrabot", "enabled": true, "url": "https://tumen.gorodrabot.ru/"},
+                    {"type": "avito", "enabled": false, "url": "https://www.avito.ru/tyumen/vakansii"}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(5, loaded.sites().size());
+
+        AppConfig.Site trudvsem = loaded.sites().get(0);
+        assertEquals("trudvsem", trudvsem.type());
+        assertEquals("https://trudvsem.ru/", trudvsem.url());
+        assertEquals("7200000000000", trudvsem.region());
+        assertNull(trudvsem.city());
+        assertEquals(Integer.valueOf(90), trudvsem.timeoutSeconds());
+        assertEquals(1, trudvsem.maxPages());
+
+        AppConfig.Site superjob = loaded.sites().get(1);
+        assertEquals("superjob", superjob.type());
+        assertEquals("Тюмень", superjob.city());
+        assertNull(superjob.region());
+        assertNull(superjob.timeoutSeconds());
+        assertEquals(2, superjob.maxPages());
+
+        AppConfig.Site zarplata = loaded.sites().get(2);
+        assertEquals("zarplata", zarplata.type());
+        assertEquals("https://tyumen.zarplata.ru/", zarplata.url());
+        assertNull(zarplata.region());
+        assertNull(zarplata.city());
+        assertNull(zarplata.timeoutSeconds());
+
+        AppConfig.Site gorodrabot = loaded.sites().get(3);
+        assertEquals("gorodrabot", gorodrabot.type());
+        assertEquals("https://tumen.gorodrabot.ru/", gorodrabot.url());
+        assertNull(gorodrabot.timeoutSeconds());
+
+        AppConfig.Site avito = loaded.sites().get(4);
+        assertEquals("avito", avito.type());
+        assertFalse(avito.enabled());
+    }
+
+    @Test
+    void loadAcceptsTimeoutSecondsBoundariesFiveAndThreeHundred() throws IOException {
+        Path config = tempDir.resolve("timeouts.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "sites": [
+                    {"type": "trudvsem", "enabled": true, "url": "https://trudvsem.ru/",
+                     "region": "7200000000000", "timeoutSeconds": 5},
+                    {"type": "trudvsem", "enabled": false, "url": "https://trudvsem.ru/",
+                     "timeoutSeconds": 300}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(Integer.valueOf(5), loaded.sites().get(0).timeoutSeconds());
+        assertEquals(Integer.valueOf(300), loaded.sites().get(1).timeoutSeconds());
+    }
+
+    @Test
+    void loadRejectsInvalidNewSiteFields() throws IOException {
+        Path config = tempDir.resolve("bad-new-sites.json");
+        List<String> invalidConfigs = List.of(
+                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"   \"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":4}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":301}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":0}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":-10}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"zarplata\",\"enabled\":true}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"zarplata\",\"enabled\":true,\"url\":\"ftp://tyumen.zarplata.ru/\"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"superjob\",\"enabled\":true,\"url\":\"tyumen.superjob.ru\"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"gorodrabot\",\"enabled\":true,\"url\":\"\"}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"zarplata\",\"enabled\":true,\"url\":\"https://tyumen.zarplata.ru/\",\"timeoutSeconds\":301}]}"
+        );
+        for (String json : invalidConfigs) {
+            Files.writeString(config, json, StandardCharsets.UTF_8);
+            IOException error = assertThrows(IOException.class, () -> ConfigLoader.load(config), json);
+            assertNotNull(error.getMessage(), json);
+        }
+    }
+
+    @Test
+    void defaultsIncludeConfiguredNewSourcesAndDisabledAvito() throws IOException {
+        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+
+        AppConfig.Site trudvsem = defaults.sites().stream()
+                .filter(site -> site.type().equals("trudvsem")).findFirst().orElseThrow();
+        assertTrue(trudvsem.enabled());
+        assertEquals("https://trudvsem.ru/", trudvsem.url());
+        assertEquals("7200000000000", trudvsem.region());
+        assertEquals(Integer.valueOf(90), trudvsem.timeoutSeconds());
+        assertEquals(1, trudvsem.maxPages());
+
+        AppConfig.Site superjob = defaults.sites().stream()
+                .filter(site -> site.type().equals("superjob")).findFirst().orElseThrow();
+        assertTrue(superjob.enabled());
+        assertEquals("Тюмень", superjob.city());
+
+        assertTrue(defaults.sites().stream().anyMatch(site ->
+                site.type().equals("zarplata") && site.enabled() && "tyumen.zarplata.ru".equals(
+                        java.net.URI.create(site.url()).getHost())));
+        assertTrue(defaults.sites().stream().anyMatch(site ->
+                site.type().equals("gorodrabot") && site.enabled() && "tumen.gorodrabot.ru".equals(
+                        java.net.URI.create(site.url()).getHost())));
+        assertTrue(defaults.sites().stream().anyMatch(site ->
+                site.type().equals("avito") && !site.enabled()));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("hirehi") && site.enabled()
+                && site.url().equals("https://hirehi.ru/") && site.maxPages() == 2));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("dreamjob") && site.enabled()
+                && site.url().equals("https://dreamjob.ru/") && site.maxPages() == 1));
+    }
+
+    @Test
+    void loadParsesHttpPollingUiAndNotificationSettings() throws IOException {
+        Path config = tempDir.resolve("settings.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "http": {
+                    "defaultTimeoutSeconds": 30,
+                    "browserUserAgent": "CustomAgent/2.0",
+                    "retries": 3,
+                    "retryDelayMs": 1500,
+                    "maxResponseBytes": 1048576,
+                    "hhApiPauseSeconds": 10
+                  },
+                  "polling": {"concurrency": 8},
+                  "ui": {
+                    "intervalOptionsMinutes": [60, 15, 60, 30],
+                    "logMaxLines": 500,
+                    "windowWidth": 1400,
+                    "windowHeight": 900
+                  },
+                  "notifications": {
+                    "windowsToast": false,
+                    "toastTimeoutSeconds": 12,
+                    "maxToastTitles": 5,
+                    "toastMaxLength": 120
+                  }
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(new AppConfig.HttpSettings(30, "CustomAgent/2.0", 3, 1500, 1048576, 10), loaded.http());
+        assertEquals(8, loaded.polling().concurrency());
+        assertEquals(List.of(60, 15, 30), loaded.ui().intervalOptionsMinutes());
+        assertEquals(500, loaded.ui().logMaxLines());
+        assertEquals(1400, loaded.ui().windowWidth());
+        assertEquals(900, loaded.ui().windowHeight());
+        assertEquals(new AppConfig.NotificationSettings(false, 12, 5, 120), loaded.notifications());
+        assertFalse(loaded.windowsToast());
+    }
+
+    @Test
+    void loadAppliesDefaultsForNewSettingsSections() throws IOException {
+        Path config = tempDir.resolve("defaults-new-settings.json");
+        Files.writeString(config, "{\"queries\":[]}", StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(AppConfig.HttpSettings.defaults(), loaded.http());
+        assertEquals(20, loaded.http().defaultTimeoutSeconds());
+        assertEquals(0, loaded.http().retries());
+        assertEquals(500, loaded.http().retryDelayMs());
+        assertEquals(20 * 1024 * 1024, loaded.http().maxResponseBytes());
+        assertEquals(600, loaded.http().hhApiPauseSeconds());
+        assertEquals(4, loaded.polling().concurrency());
+        assertEquals(AppConfig.UiSettings.defaults(), loaded.ui());
+        assertEquals(200, loaded.ui().logMaxLines());
+        assertEquals(1200, loaded.ui().windowWidth());
+        assertEquals(750, loaded.ui().windowHeight());
+        assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), loaded.notifications());
+        assertTrue(loaded.windowsToast());
+    }
+
+    @Test
+    void loadAppliesDefaultsForEmptyNewSettingsObjects() throws IOException {
+        Path config = tempDir.resolve("empty-sections.json");
+        Files.writeString(config, """
+                {"queries": [], "http": {}, "polling": {}, "ui": {}, "notifications": {}}
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(AppConfig.HttpSettings.defaults(), loaded.http());
+        assertEquals(4, loaded.polling().concurrency());
+        assertEquals(AppConfig.UiSettings.defaults(), loaded.ui());
+        assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), loaded.notifications());
+    }
+
+    @Test
+    void defaultsPopulateNewSettingsWithExpectedDefaults() throws IOException {
+        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+
+        assertEquals(AppConfig.HttpSettings.defaults(), defaults.http());
+        assertEquals(4, defaults.polling().concurrency());
+        assertEquals(AppConfig.UiSettings.defaults(), defaults.ui());
+        assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), defaults.notifications());
+        assertTrue(defaults.windowsToast());
+    }
+
+    @Test
+    void loadUsesDefaultUiOptionsWhenOmittedAndAcceptsEmptyList() throws IOException {
+        Path config = tempDir.resolve("ui.json");
+        Files.writeString(config, """
+                {"queries": [], "ui": {"windowWidth": 500}}
+                """, StandardCharsets.UTF_8);
+        AppConfig partial = ConfigLoader.load(config);
+        assertEquals(AppConfig.UiSettings.defaults().intervalOptionsMinutes(), partial.ui().intervalOptionsMinutes());
+        assertEquals(200, partial.ui().logMaxLines());
+        assertEquals(500, partial.ui().windowWidth());
+        assertEquals(750, partial.ui().windowHeight());
+
+        Files.writeString(config, """
+                {"queries": [], "ui": {"intervalOptionsMinutes": [], "logMaxLines": 1}}
+                """, StandardCharsets.UTF_8);
+        AppConfig emptyOptions = ConfigLoader.load(config);
+        assertTrue(emptyOptions.ui().intervalOptionsMinutes().isEmpty());
+        assertEquals(1, emptyOptions.ui().logMaxLines());
+    }
+
+    @Test
+    void loadFallsBackToDefaultBrowserUserAgentWhenBlank() throws IOException {
+        Path config = tempDir.resolve("blank-agent.json");
+        Files.writeString(config, """
+                {"queries": [], "http": {"browserUserAgent": "   ", "retries": 2}}
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(AppConfig.HttpSettings.defaults().browserUserAgent(), loaded.http().browserUserAgent());
+        assertEquals(2, loaded.http().retries());
+        assertEquals(AppConfig.HttpSettings.defaults().defaultTimeoutSeconds(), loaded.http().defaultTimeoutSeconds());
+    }
+
+    @Test
+    void loadAcceptsNewSettingsBoundaries() throws IOException {
+        Path config = tempDir.resolve("settings-boundaries.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "http": {
+                    "defaultTimeoutSeconds": 5,
+                    "retries": 0,
+                    "retryDelayMs": 0,
+                    "maxResponseBytes": 1,
+                    "hhApiPauseSeconds": 1
+                  },
+                  "polling": {"concurrency": 1},
+                  "ui": {
+                    "intervalOptionsMinutes": [1],
+                    "logMaxLines": 1,
+                    "windowWidth": 400,
+                    "windowHeight": 400
+                  },
+                  "notifications": {
+                    "toastTimeoutSeconds": 1,
+                    "maxToastTitles": 1,
+                    "toastMaxLength": 1
+                  }
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig min = ConfigLoader.load(config);
+        assertEquals(5, min.http().defaultTimeoutSeconds());
+        assertEquals(AppConfig.HttpSettings.defaults().browserUserAgent(), min.http().browserUserAgent());
+        assertEquals(0, min.http().retries());
+        assertEquals(0, min.http().retryDelayMs());
+        assertEquals(1, min.http().maxResponseBytes());
+        assertEquals(1, min.http().hhApiPauseSeconds());
+        assertEquals(1, min.polling().concurrency());
+        assertEquals(List.of(1), min.ui().intervalOptionsMinutes());
+        assertEquals(1, min.ui().logMaxLines());
+        assertEquals(400, min.ui().windowWidth());
+        assertEquals(400, min.ui().windowHeight());
+        assertEquals(new AppConfig.NotificationSettings(true, 1, 1, 1), min.notifications());
+
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "http": {
+                    "defaultTimeoutSeconds": 300,
+                    "browserUserAgent": "Agent/1.0",
+                    "retries": 10,
+                    "retryDelayMs": 60000,
+                    "maxResponseBytes": 134217728,
+                    "hhApiPauseSeconds": 86400
+                  },
+                  "polling": {"concurrency": 64},
+                  "ui": {
+                    "intervalOptionsMinutes": [1440],
+                    "logMaxLines": 10000,
+                    "windowWidth": 4000,
+                    "windowHeight": 4000
+                  },
+                  "notifications": {
+                    "windowsToast": false,
+                    "toastTimeoutSeconds": 300,
+                    "maxToastTitles": 50,
+                    "toastMaxLength": 4000
+                  }
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig max = ConfigLoader.load(config);
+        assertEquals(new AppConfig.HttpSettings(300, "Agent/1.0", 10, 60000, 134217728, 86400), max.http());
+        assertEquals(64, max.polling().concurrency());
+        assertEquals(List.of(1440), max.ui().intervalOptionsMinutes());
+        assertEquals(10000, max.ui().logMaxLines());
+        assertEquals(4000, max.ui().windowWidth());
+        assertEquals(4000, max.ui().windowHeight());
+        assertEquals(new AppConfig.NotificationSettings(false, 300, 50, 4000), max.notifications());
+        assertFalse(max.windowsToast());
+    }
+
+    @Test
+    void loadRejectsInvalidNewSettings() throws IOException {
+        Path config = tempDir.resolve("bad-settings.json");
+        List<String> invalidConfigs = List.of(
+                "{\"queries\":[],\"http\":{\"defaultTimeoutSeconds\":4}}",
+                "{\"queries\":[],\"http\":{\"defaultTimeoutSeconds\":301}}",
+                "{\"queries\":[],\"http\":{\"retries\":-1}}",
+                "{\"queries\":[],\"http\":{\"retries\":11}}",
+                "{\"queries\":[],\"http\":{\"retryDelayMs\":-1}}",
+                "{\"queries\":[],\"http\":{\"retryDelayMs\":60001}}",
+                "{\"queries\":[],\"http\":{\"maxResponseBytes\":0}}",
+                "{\"queries\":[],\"http\":{\"maxResponseBytes\":134217729}}",
+                "{\"queries\":[],\"http\":{\"hhApiPauseSeconds\":0}}",
+                "{\"queries\":[],\"http\":{\"hhApiPauseSeconds\":86401}}",
+                "{\"queries\":[],\"http\":{\"browserUserAgent\":\"Bad\\nAgent\"}}",
+                "{\"queries\":[],\"polling\":{\"concurrency\":0}}",
+                "{\"queries\":[],\"polling\":{\"concurrency\":65}}",
+                "{\"queries\":[],\"ui\":{\"intervalOptionsMinutes\":[0]}}",
+                "{\"queries\":[],\"ui\":{\"intervalOptionsMinutes\":[-5]}}",
+                "{\"queries\":[],\"ui\":{\"intervalOptionsMinutes\":[null]}}",
+                "{\"queries\":[],\"ui\":{\"logMaxLines\":0}}",
+                "{\"queries\":[],\"ui\":{\"logMaxLines\":10001}}",
+                "{\"queries\":[],\"ui\":{\"windowWidth\":399}}",
+                "{\"queries\":[],\"ui\":{\"windowWidth\":4001}}",
+                "{\"queries\":[],\"ui\":{\"windowHeight\":399}}",
+                "{\"queries\":[],\"ui\":{\"windowHeight\":4001}}",
+                "{\"queries\":[],\"notifications\":{\"toastTimeoutSeconds\":0}}",
+                "{\"queries\":[],\"notifications\":{\"toastTimeoutSeconds\":301}}",
+                "{\"queries\":[],\"notifications\":{\"maxToastTitles\":0}}",
+                "{\"queries\":[],\"notifications\":{\"maxToastTitles\":51}}",
+                "{\"queries\":[],\"notifications\":{\"toastMaxLength\":0}}",
+                "{\"queries\":[],\"notifications\":{\"toastMaxLength\":4001}}"
+        );
+        for (String json : invalidConfigs) {
+            Files.writeString(config, json, StandardCharsets.UTF_8);
+            IOException error = assertThrows(IOException.class, () -> ConfigLoader.load(config), json);
+            assertNotNull(error.getMessage(), json);
+            assertTrue(error.getMessage().contains("Некорректный конфиг"), json);
+        }
+    }
+
+    @Test
+    void loadPointsSiteTemplatesDirToSourcesSiblingOfConfig() throws IOException {
+        Path configDir = tempDir.resolve("nested/config");
+        Path config = configDir.resolve("config.json");
+        Files.createDirectories(configDir);
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "sites": [
+                    {"type": "hh", "enabled": true, "url": "https://hh.ru/"},
+                    {"type": "habr", "enabled": false, "url": "ftp://ignored"}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+        Path expected = configDir.toAbsolutePath().normalize().resolve("sources");
+
+        assertEquals(2, loaded.sites().size());
+        assertEquals(expected, loaded.sites().get(0).templatesDir());
+        assertEquals(expected, loaded.sites().get(1).templatesDir());
+        assertTrue(expected.isAbsolute());
+    }
+
+    @Test
+    void defaultsSetSiteTemplatesDirNextToConfig() throws IOException {
+        Path config = tempDir.resolve("custom/config.json");
+        AppConfig defaults = ConfigLoader.defaults(config);
+        Path expected = config.toAbsolutePath().normalize().getParent().resolve("sources");
+
+        assertFalse(defaults.sites().isEmpty());
+        assertTrue(defaults.sites().stream().allMatch(site -> expected.equals(site.templatesDir())));
+    }
+
+    @Test
+    void parseIntervalSupportsAllUnitsAndTrimsCase() {
+        assertEquals(Duration.ofSeconds(30), ConfigLoader.parseInterval("30s", null));
+        assertEquals(Duration.ofMinutes(15), ConfigLoader.parseInterval("15m", null));
+        assertEquals(Duration.ofHours(12), ConfigLoader.parseInterval("12h", null));
+        assertEquals(Duration.ofDays(2), ConfigLoader.parseInterval("2d", null));
+        assertEquals(Duration.ofMinutes(5), ConfigLoader.parseInterval(" 5M ", 99L));
+        assertEquals(Duration.ofHours(1), ConfigLoader.parseInterval("01H", null));
+    }
+
+    @Test
+    void parseIntervalUsesMinutesOrTwelveHourDefaultWhenIntervalAbsent() {
+        assertEquals(Duration.ofHours(12), ConfigLoader.parseInterval(null, null));
+        assertEquals(Duration.ofMinutes(7), ConfigLoader.parseInterval(null, 7L));
+        assertEquals(Duration.ofHours(3), ConfigLoader.parseInterval("3h", 45L));
+    }
+
+    @Test
+    void parseIntervalRejectsInvalidValues() {
+        List<String> invalidIntervals = List.of(
+                "", " ", "12", "h", "0s", "0m", "-5m", "1.5h", "5w", "abc", "12ms",
+                "99999999999999999999h", "9223372036854775807d");
+        for (String invalid : invalidIntervals) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> ConfigLoader.parseInterval(invalid, null), invalid);
+        }
+        assertThrows(IllegalArgumentException.class, () -> ConfigLoader.parseInterval(null, 0L));
+        assertThrows(IllegalArgumentException.class, () -> ConfigLoader.parseInterval(null, -1L));
+    }
+}

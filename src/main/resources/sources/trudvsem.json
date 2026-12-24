@@ -1,0 +1,28 @@
+{
+  "kind": "json",
+  "search": { "maxPagesDefault": 2 },
+  "api": {
+    "url": "https://opendata.trudvsem.ru/api/v1/vacancies",
+    "queryParam": "text",
+    "pageParam": "offset",
+    "pageSizeParam": "limit",
+    "firstPage": 0,
+    "pageSize": 100,
+    "userAgent": "JobWatcher/1.0"
+  },
+  "allowedHosts": ["trudvsem.ru"],
+  "vacancyPathRegex": "/vacancy/card/[a-zA-Z0-9-]+/([a-zA-Z0-9-]+)/?",
+  "link": { "baseUrl": "https://trudvsem.ru" },
+  "paths": {
+    "status": "/status", "error": "/meta/error", "total": "/meta/total", "items": "/results/vacancies",
+    "item": "/vacancy", "regionCode": "/region/region_code", "regionName": "/region/name",
+    "title": "/job-name", "id": "/id", "url": "/vac_url", "alternateUrl": "/vac-url",
+    "skills": "/skills", "company": "/company/name", "publishedAt": "/creation-date",
+    "requirements": "/requirements", "duty": "/duty", "addresses": "/addresses/address",
+    "location": "/location", "salaryMin": "/salary_min", "salaryMax": "/salary_max", "salary": "/salary"
+  },
+  "regex": {
+    "rubleSuffix": "(?iu)\\s*(?:₽|«руб\\.»|руб\\.?|RUB|RUR)$",
+    "salaryAmount": "[0-9]+(?:[.,][0-9]+)?"
+  }
+}

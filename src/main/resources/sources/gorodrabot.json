@@ -1,0 +1,23 @@
+{
+  "search": {
+    "baseUrl": "https://gorodrabot.ru",
+    "path": "/",
+    "queryParam": "q",
+    "pageParam": "p",
+    "firstPage": 1,
+    "omitFirstPageParam": true,
+    "maxPagesDefault": 2
+  },
+  "allowedHosts": ["gorodrabot.ru"],
+  "vacancyPathRegex": "/advert/(\\d+)(?:/[\\p{L}\\p{N}_-]+)?/?",
+  "cardSelector": "[data-qa=vacancy], [data-qa=vacancy-card], .vacancy.snippet",
+  "anchorSelector": "a[data-qa=vacancy-title], [data-qa=vacancy-title] a, a[data-qa=vacancy-link], a.snippet__title-link",
+  "fields": {
+    "link": { "attribute": "href" },
+    "company": "[data-qa=vacancy-company], .snippet__meta-item_company",
+    "salary": "[data-qa=vacancy-salary], .snippet__salary-group, .snippet__salary",
+    "city": "[data-qa=vacancy-location], [data-qa=vacancy-city], .snippet__meta-item_location",
+    "details": "[data-qa=vacancy-description], .snippet__desc",
+    "publishedAt": { "selector": "time[datetime], [data-qa=vacancy-date][datetime]", "attribute": "datetime" }
+  }
+}

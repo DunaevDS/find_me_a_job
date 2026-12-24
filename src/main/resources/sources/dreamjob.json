@@ -1,0 +1,17 @@
+{
+  "search": {"maxPagesDefault": 2},
+  "listing": {"path": "/vakansii", "queryParameter": "jbfrp[text]"},
+  "allowedHosts": ["dreamjob.ru"],
+  "vacancyPathRegex": "/employers/\\d+/vakansii/(\\d+)/?",
+  "cardSelector": "div.vacancy-new.vacancy-new__item",
+  "anchorSelector": "a.vacancy-new__main-link[href]",
+  "selectors": {"levels": ".tags__item"},
+  "fields": {
+    "href": {"attribute": "href"},
+    "title": ".vacancy-new__heading",
+    "company": ".vacancy-new__employer-name",
+    "salary": ".vacancy-new__salary",
+    "city": ".vacancy-new__city",
+    "preview": ".vacancy-new__text-preview"
+  }
+}

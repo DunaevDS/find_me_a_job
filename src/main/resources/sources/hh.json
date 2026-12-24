@@ -1,0 +1,61 @@
+{
+  "search": {
+    "baseUrl": "https://hh.ru",
+    "path": "/search/vacancy",
+    "queryParam": "text",
+    "areaParam": "area",
+    "pageParam": "page",
+    "firstPage": 0,
+    "maxPagesDefault": 2
+  },
+  "api": {
+    "kind": "json",
+    "paths": {
+      "items": "/items", "page": "/page", "pages": "/pages", "id": "/id", "title": "/name",
+      "url": "/alternate_url", "requirement": "/snippet/requirement", "responsibility": "/snippet/responsibility",
+      "company": "/employer/name", "salaryRange": "/salary_range", "salary": "/salary",
+      "city": "/area/name", "publishedAt": "/published_at"
+    },
+    "url": "https://api.hh.ru/vacancies",
+    "regionsUrl": "https://api.hh.ru/areas",
+    "queryParam": "text",
+    "areaParam": "area",
+    "pageParam": "page",
+    "pageSizeParam": "per_page",
+    "firstPage": 0,
+    "pageSize": 50,
+    "userAgent": "JobWatcher/1.0"
+  },
+  "allowedHosts": ["hh.ru"],
+  "vacancyPathRegex": "/vacancy/(\\d+)/?",
+  "link": {
+    "baseUrl": "https://hh.ru",
+    "fallbackPathPrefix": "/vacancy/"
+  },
+  "cardSelector": "article[data-qa~=(?:^|\\s)\\Qvacancy-serp__vacancy\\E(?:\\s|$)]",
+  "anchorSelector": "a[data-qa~=(?:^|\\s)\\Qserp-item__title\\E(?:\\s|$)]",
+  "fields": {
+    "link": { "attribute": "href" },
+    "title": "span[data-qa~=(?:^|\\s)\\Qserp-item__title-text\\E(?:\\s|$)]",
+    "company": "[data-qa~=(?:^|\\s)\\Qvacancy-serp__vacancy-employer-text\\E(?:\\s|$)]",
+    "employerLink": "a",
+    "city": "[data-qa~=(?:^|\\s)\\Qvacancy-serp__vacancy-address\\E(?:\\s|$)]",
+    "details": "[data-qa~=(?:^|\\s)\\Qvacancy-serp__vacancy_snippet_requirement\\E(?:\\s|$)]"
+  },
+  "selectors": {
+    "employer": "[data-qa~=(?:^|\\s)\\Qvacancy-serp__vacancy-employer\\E(?:\\s|$)]",
+    "compensation": "[data-qa*=compensation], [data-qa~=(?:^|\\s)\\Qvacancy-serp__vacancy-salary\\E(?:\\s|$)]",
+    "compensationHeader": "div[class*=vacancy-info--] > span[class*=vacancy-name-wrapper--]",
+    "compensationSpacing": "[class*=magritte-v-spacing___]",
+    "compensationBlock": "div",
+    "compensationAmount": "span",
+    "compensationData": "data"
+  },
+  "salary": { "dataAttribute": "value" },
+  "regex": {
+    "apiId": "\\d+",
+    "dataAmount": "[0-9]+(?:[.,][0-9]+)?",
+    "currencyCode": "[A-Z]{3}",
+    "salary": "(?iu)(?<![\\p{L}\\p{N}.,/])(?:от |до )?(?:[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)(?:[,.][0-9]{1,2})?(?: ?[–—−-] ?(?:[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)(?:[,.][0-9]{1,2})?)? ?(?:₽|[$]|€|₸|₴|руб(?:\\.|л(?:ей|я|ь))?|RUB|RUR|USD|EUR|KZT|BYN|UAH|GEL|UZS|KGS|AZN|CNY|GBP|тыс\\.?(?: ?₽| ?руб\\.?)|Br|сум|сом)(?![\\p{L}\\p{N}])"
+  }
+}

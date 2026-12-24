@@ -1,0 +1,29 @@
+{
+  "search": {"maxPagesDefault": 2},
+  "listing": {"path": "/vacancies", "queryParameter": "q", "includeFirstPage": true, "parameters": {"type": "all"}},
+  "allowedHosts": ["habr.com"],
+  "vacancyPathRegex": "/vacancies/(\\d+)/?",
+  "cardSelector": "div.vacancy-card",
+  "anchorSelector": "a.vacancy-card__title-link",
+  "selectors": {
+    "meta": ".vacancy-card__meta, .vacancy-meta",
+    "chips": ".basic-chip",
+    "chipLabels": ".chip-with-icon__text",
+    "chipIcon": ".chip-with-icon__icon",
+    "gradeIcon": ".svg-icon--icon-grade, .basic-chip--color-ui-turquoise",
+    "cityIcon": ".svg-icon--icon-placemark",
+    "svgUse": "use",
+    "noSalary": ".vacancy-card__meta--noSalary, .predicted-salary",
+    "skills": ".vacancy-card__skills-chip, .vacancy-card__skills .basic-chip, .vacancy-card__skills a"
+  },
+  "gradeIconSuffix": "#grade",
+  "cityIconSuffix": "#placemark",
+  "fields": {
+    "title": {},
+    "href": {"attribute": "href"},
+    "company": [".vacancy-card__company a", ".vacancy-card__company"],
+    "published": {"selector": "time[datetime], .vacancy-card__date [datetime], .vacancy-card__date[datetime]", "attribute": "datetime"},
+    "salary": ".vacancy-card__salary, .basic-salary",
+    "skills": ".vacancy-card__skills"
+  }
+}

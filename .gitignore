@@ -1,0 +1,5 @@
+# Project exclude paths
+/target/
+/dist/
+/data/
+/.idea/csv-editor.xml

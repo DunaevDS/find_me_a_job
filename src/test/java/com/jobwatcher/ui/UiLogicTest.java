@@ -1,0 +1,117 @@
+package com.jobwatcher.ui;
+
+import com.jobwatcher.config.AppConfig.UiSettings;
+import com.jobwatcher.model.StoredVacancy;
+import com.jobwatcher.model.Vacancy;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class UiLogicTest {
+    private static final Instant OLD = Instant.parse("2026-01-01T10:00:00Z");
+    private static final Instant RECENT = OLD.plusSeconds(60);
+    private static final Set<String> JAVA = Set.of("java");
+    private static final Set<String> HH = Set.of("hh");
+
+    @Test
+    void formatsIntervalsWithoutZeroParts() {
+        assertEquals("—", UiLogic.formatInterval(null));
+        assertEquals("0 с", UiLogic.formatInterval(Duration.ZERO));
+        assertEquals("15 с", UiLogic.formatInterval(Duration.ofSeconds(15)));
+        assertEquals("10 мин", UiLogic.formatInterval(Duration.ofMinutes(10)));
+        assertEquals("10 мин 9 с", UiLogic.formatInterval(Duration.ofMinutes(10).plusSeconds(9)));
+        assertEquals("24 ч", UiLogic.formatInterval(Duration.ofDays(1)));
+        assertEquals("2 ч 5 с", UiLogic.formatInterval(Duration.ofHours(2).plusSeconds(5)));
+        assertEquals("2 ч 3 мин 5 с", UiLogic.formatInterval(Duration.ofHours(2).plusMinutes(3).plusSeconds(5)));
+    }
+
+    @Test
+    void sortsDatesChronologicallyWithNullFirstInAscendingOrder() {
+        var dates = new ArrayList<>(Arrays.asList(RECENT, null, OLD));
+        dates.sort(UiLogic.dateComparator());
+        assertEquals(Arrays.asList(null, OLD, RECENT), dates);
+    }
+
+    @Test
+    void sortsNewestFirstAndNullLastWhenDescending() {
+        var dates = new ArrayList<>(Arrays.asList(OLD, null, RECENT));
+        dates.sort(UiLogic.dateComparator().reversed());
+        assertEquals(Arrays.asList(RECENT, OLD, null), dates);
+    }
+
+    @Test
+    void matchesOnlyWhenBothCategoryAndSourceAreSelected() {
+        assertTrue(UiLogic.matches(vacancy("new", true, "java", "hh"), true, JAVA, HH));
+        assertFalse(UiLogic.matches(vacancy("sql", true, "sql", "hh"), false, JAVA, HH));
+        assertFalse(UiLogic.matches(vacancy("habr", true, "java", "habr"), false, JAVA, HH));
+    }
+
+    @Test
+    void matchesViewedRowsOnlyWhenOnlyNewIsOff() {
+        StoredVacancy viewed = vacancy("viewed", false, "java", "hh");
+        assertFalse(UiLogic.matches(viewed, true, JAVA, HH));
+        assertTrue(UiLogic.matches(viewed, false, JAVA, HH));
+    }
+
+    @Test
+    void rejectsEmptySelectionsAndMissingIds() {
+        StoredVacancy row = vacancy("new", true, "java", "hh");
+        assertFalse(UiLogic.matches(row, false, Set.of(), HH));
+        assertFalse(UiLogic.matches(row, false, JAVA, Set.of()));
+        assertFalse(UiLogic.matches(vacancy("uncategorized", true, null, "hh"), false, JAVA, HH));
+        assertFalse(UiLogic.matches(vacancy("no-source", true, "java", null), false, JAVA, HH));
+    }
+
+    @Test
+    void returnsNewSelectedKeysInInputOrder() {
+        assertEquals(List.of("habr:2", "hh:1"), UiLogic.selectedNewKeys(List.of(
+                vacancy("2", true, "java", "habr"), vacancy("seen", false, "java", "hh"),
+                vacancy("1", true, "java", "hh"))));
+        assertTrue(UiLogic.selectedNewKeys(List.of()).isEmpty());
+    }
+
+    @Test
+    void resolvesKnownUnknownAndMissingCategoryLabels() {
+        Map<String, String> labels = Map.of("java", "Java / JVM");
+        assertEquals("Java / JVM", UiLogic.categoryLabel("java", labels));
+        assertEquals("legacy", UiLogic.categoryLabel("legacy", labels));
+        assertEquals("—", UiLogic.categoryLabel(null, labels));
+        assertEquals("—", UiLogic.categoryLabel("  ", labels));
+    }
+
+    @Test
+    void keepsConfiguredOrderAndDoesNotDuplicateCurrentInterval() {
+        UiSettings settings = settings(60, 10);
+        List<Duration> configured = List.of(Duration.ofHours(1), Duration.ofMinutes(10));
+        assertEquals(configured, UiLogic.intervalOptions(settings, null));
+        assertEquals(configured, UiLogic.intervalOptions(settings, Duration.ofMinutes(10)));
+        assertTrue(UiLogic.intervalOptions(settings(), null).isEmpty());
+    }
+
+    @Test
+    void appendsActiveOverrideMissingFromNewConfiguration() {
+        Duration override = Duration.ofSeconds(75);
+        assertEquals(List.of(Duration.ofMinutes(25), Duration.ofMinutes(45), override),
+                UiLogic.intervalOptions(settings(25, 45), override));
+        assertEquals(List.of(override), UiLogic.intervalOptions(settings(), override));
+    }
+
+    private static UiSettings settings(Integer... intervals) {
+        return new UiSettings(List.of(intervals), 100, 1000, 700);
+    }
+
+    private static StoredVacancy vacancy(String id, boolean isNew, String category, String source) {
+        var vacancy = new Vacancy(source, id, "Java", "", "", "", OLD, "", "java", "—", "", category);
+        return new StoredVacancy(vacancy, OLD, OLD, isNew);
+    }
+}

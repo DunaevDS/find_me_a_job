@@ -1,0 +1,26 @@
+{
+  "search": {"maxPagesDefault": 2},
+  "listing": {"path": "/jobs", "queryParameter": "search"},
+  "allowedHosts": ["workaem.com"],
+  "vacancyPathRegex": "/jobs/[^/]+-([a-f0-9]{12})/?",
+  "regex": {"cardId": "feed-job-([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})"},
+  "cardSelector": "[id^=feed-job-], [class~=JobCard-\\S+__card(?:\\s|$)]",
+  "anchorSelector": "a[class*=__cardLink][href], a[href]:has(h2)",
+  "selectors": {
+    "standaloneCards": "a[href^=/jobs/]:has(h2), a[class*=__cardLink][href]:has(h2)",
+    "empty": "section[class*=SearchRules-][class*=__emptyPanel]",
+    "next": "li.ant-pagination-next[aria-disabled=false]",
+    "levels": "[class*=__factsLine] [class~=__fact(?:\\s|$)]",
+    "skills": "[class*=__tagsRow] [class*=Chip-][class*=__chip]",
+    "salary": "[class~=__salaryLine(?:\\s|$)] [class~=__salary(?:\\s|$)]",
+    "estimatedSalary": "[class*=__salaryEstimate]"
+  },
+  "estimatedSalaryText": "оценка workaem",
+  "estimatedSalaryPrefix": "\u2248",
+  "fields": {
+    "href": {"attribute": "href"},
+    "title": ["h2", {}],
+    "company": "[class*=__companyName]:not([class*=__companyPreview])",
+    "city": "[class*=__metaFacts] [class*=__metaText]"
+  }
+}

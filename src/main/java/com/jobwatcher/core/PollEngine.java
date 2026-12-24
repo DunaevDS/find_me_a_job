@@ -1,0 +1,218 @@
+package com.jobwatcher.core;
+
+import com.jobwatcher.config.AppConfig;
+import com.jobwatcher.model.Vacancy;
+import com.jobwatcher.notify.WindowsToastNotifier;
+import com.jobwatcher.source.DreamjobSource;
+import com.jobwatcher.source.GorodrabotSource;
+import com.jobwatcher.source.HabrSource;
+import com.jobwatcher.source.HhSource;
+import com.jobwatcher.source.HireHiSource;
+import com.jobwatcher.source.SuperjobSource;
+import com.jobwatcher.source.TrudvsemSource;
+import com.jobwatcher.source.VacancySource;
+import com.jobwatcher.source.ZarplataSource;
+import com.jobwatcher.source.WorkaemSource;
+import com.jobwatcher.source.VacarioSource;
+import com.jobwatcher.store.VacancyStore;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.function.Consumer;
+
+public final class PollEngine implements AutoCloseable {
+    private final Consumer<String> log;
+    private final WindowsToastNotifier notifier;
+    private final Map<String, VacancySource> sourceOverrides;
+    private HttpClient client;
+    private Map<String, VacancySource> sources = Map.of();
+    private AppConfig.HttpSettings httpSettings;
+    private volatile boolean closed;
+    private volatile Thread pollingThread;
+
+    public PollEngine(Consumer<String> log) {
+        this(log, null);
+    }
+
+    PollEngine(Consumer<String> log, Map<String, VacancySource> sourceOverrides) {
+        this.log = line -> { synchronized (log) { log.accept(line); } };
+        notifier = new WindowsToastNotifier(this.log);
+        this.sourceOverrides = sourceOverrides == null ? null : Map.copyOf(sourceOverrides);
+    }
+
+    private synchronized Map<String, VacancySource> sources(AppConfig.HttpSettings settings) {
+        if (closed) throw new IllegalStateException("Движок опроса закрыт");
+        if (sourceOverrides != null) return sourceOverrides;
+        if (settings.equals(httpSettings)) return sources;
+        if (client != null) client.shutdownNow();
+        client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(settings.defaultTimeoutSeconds()))
+                .followRedirects(HttpClient.Redirect.NORMAL).build();
+        sources = Map.of("hh", new HhSource(client, log, settings), "habr", new HabrSource(client, log, settings),
+                "trudvsem", new TrudvsemSource(client, log, settings), "zarplata", new ZarplataSource(client, log, settings),
+                "superjob", new SuperjobSource(client, log, settings), "gorodrabot", new GorodrabotSource(client, log, settings),
+                "hirehi", new HireHiSource(client, log, settings), "dreamjob", new DreamjobSource(client, log, settings),
+                "workaem", new WorkaemSource(client, log, settings), "vacario", new VacarioSource(client, log, settings));
+        httpSettings = settings;
+        return sources;
+    }
+
+    public Result poll(AppConfig config) throws IOException, InterruptedException {
+        return poll(config, null, null);
+    }
+
+    public Result poll(AppConfig config, Collection<String> activeCategoryIds) throws IOException, InterruptedException {
+        return poll(config, activeCategoryIds, null);
+    }
+
+    public Result poll(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds)
+            throws IOException, InterruptedException {
+        synchronized (this) {
+            if (closed || pollingThread != null) throw new IllegalStateException("Опрос недоступен");
+            pollingThread = Thread.currentThread();
+        }
+        try {
+            return pollCycle(config, activeCategoryIds, activeSourceIds);
+        } finally {
+            synchronized (this) { pollingThread = null; }
+        }
+    }
+
+    private Result pollCycle(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds)
+            throws IOException, InterruptedException {
+        Map<String, VacancySource> adapters = sources(config.http());
+        log.accept("Старт цикла опроса");
+        var found = new LinkedHashMap<String, Vacancy>();
+        var updates = new ArrayList<Vacancy>();
+        var sourceTotals = new LinkedHashMap<String, Integer>();
+        int succeeded = 0;
+        int failed = 0;
+        var knownSites = config.sites().stream().filter(AppConfig.Site::enabled).filter(site -> {
+            if (adapters.containsKey(site.type())) return true;
+            log.accept("Неизвестный тип источника: " + site.type() + "; пропуск");
+            return false;
+        }).filter(site -> activeSourceIds == null || activeSourceIds.contains(site.type())).toList();
+        var categories = config.categories().stream()
+                .filter(category -> activeCategoryIds == null || activeCategoryIds.contains(category.id())).toList();
+        if (categories.isEmpty() || knownSites.isEmpty()) {
+            log.accept(categories.isEmpty() ? "Категории не выбраны" : "Источники не выбраны");
+            return new Result(List.of(), new VacancyStore.MergeResult(store(config).load(), List.of()), 0, Map.of());
+        }
+        var categoryTotals = new LinkedHashMap<String, Integer>();
+        var tasks = new ArrayList<PollTask>();
+        for (var category : categories) {
+            categoryTotals.put(category.id(), 0);
+            var queries = QueryExpander.expand(category.queries(), config.levelWords());
+            for (var site : knownSites) {
+                sourceTotals.putIfAbsent(site.type(), 0);
+                for (String query : queries) {
+                    tasks.add(new PollTask(category, site, query));
+                }
+            }
+        }
+        var permits = new Semaphore(config.polling().concurrency());
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            var futures = new ArrayList<Future<TaskResult>>(tasks.size());
+            for (var task : tasks) {
+                if (Thread.interrupted()) throw new InterruptedException();
+                futures.add(executor.submit(() -> executeTask(task, adapters, config, permits)));
+            }
+            for (int i = 0; i < futures.size(); i++) {
+                var task = tasks.get(i);
+                TaskResult result;
+                try { result = futures.get(i).get(); }
+                catch (ExecutionException ex) {
+                    if (ex.getCause() instanceof InterruptedException ie) throw ie;
+                    if (ex.getCause() instanceof Error error) throw error;
+                    throw new IOException("Сбой задачи опроса", ex.getCause());
+                }
+                if (!result.success()) { failed++; continue; }
+                succeeded++;
+                for (var vacancy : result.vacancies()) {
+                    var first = found.putIfAbsent(vacancy.key(), vacancy);
+                    if (first == null) {
+                        sourceTotals.merge(task.site().type(), 1, Integer::sum);
+                        categoryTotals.merge(task.category().id(), 1, Integer::sum);
+                    }
+                    if (first == null || first.category().equals(vacancy.category())) updates.add(vacancy);
+                }
+            }
+        } finally {
+            // Не ждём бесконечно адаптер, который проигнорировал прерывание; рабочие потоки виртуальные.
+            executor.shutdownNow();
+        }
+        if (Thread.interrupted()) throw new InterruptedException();
+        if (succeeded == 0 && failed > 0) throw new IOException("Не удалось опросить ни одного источника");
+        var vacancies = List.copyOf(found.values());
+        var saved = store(config).merge(updates, Instant.now());
+        if (saved.csvWarning() != null) log.accept(saved.csvWarning());
+        log.accept("Цикл завершён: уникальных " + vacancies.size() + ", новых " + saved.newlyFound().size()
+                + ", в истории " + saved.vacancies().size() + ", ошибок запросов " + failed);
+        if (config.windowsToast() && !saved.newlyFound().isEmpty()) notifier.notifyNew(saved.newlyFound(), config.notifications());
+        log.accept("Уникальных по категориям: " + categoryTotals);
+        return new Result(vacancies, saved, failed, java.util.Collections.unmodifiableMap(sourceTotals));
+    }
+
+    private TaskResult executeTask(PollTask task, Map<String, VacancySource> adapters, AppConfig config, Semaphore permits)
+            throws InterruptedException {
+        permits.acquire();
+        String prefix = "[" + task.category().id() + "][" + task.site().type() + "] ";
+        try {
+            log.accept(prefix + "Запрос: " + task.query());
+            var results = adapters.get(task.site().type()).search(task.site(), task.query(), config.userAgent());
+            var passed = results.stream().filter(v -> VacancyFilter.matches(v, task.category(), config.filters().excludeCompanies()))
+                    .map(v -> v.withCategory(task.category().id())).toList();
+            log.accept(prefix + "«" + task.query() + "»: найдено " + results.size() + ", после фильтров " + passed.size());
+            return new TaskResult(true, passed);
+        } catch (IOException | RuntimeException ex) {
+            log.accept(prefix + "Ошибка: " + ex);
+            return new TaskResult(false, List.of());
+        } finally {
+            permits.release();
+        }
+    }
+
+    private record PollTask(AppConfig.Category category, AppConfig.Site site, String query) { }
+    private record TaskResult(boolean success, List<Vacancy> vacancies) { }
+
+    static VacancyStore store(AppConfig config) {
+        return new VacancyStore(config.dataDir(), config.categories().getFirst().id(), config.categoryLabels());
+    }
+
+    Map<String, String> sourceLabels(AppConfig config) {
+        var adapters = sources(config.http());
+        var labels = new LinkedHashMap<String, String>();
+        for (var site : config.sites()) {
+            String type = site.type();
+            if (!site.enabled() || !adapters.containsKey(type)) continue;
+            String host = site.url() == null ? null : URI.create(site.url()).getHost();
+            labels.putIfAbsent(type, host == null || host.equalsIgnoreCase(type) ? type : type + " (" + host + ")");
+        }
+        return Collections.unmodifiableMap(labels);
+    }
+
+    @Override public void close() {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            if (pollingThread != null && pollingThread != Thread.currentThread()) pollingThread.interrupt();
+            if (client != null) client.shutdownNow();
+        }
+        notifier.close();
+    }
+
+    public record Result(List<Vacancy> found, VacancyStore.MergeResult saved, int failed, Map<String, Integer> sourceTotals) { }
+}
