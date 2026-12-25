@@ -1,6 +1,7 @@
 package com.jobwatcher.ui;
 
 import com.jobwatcher.config.AppConfig.UiSettings;
+import com.jobwatcher.config.ConfigLoader;
 import com.jobwatcher.model.StoredVacancy;
 import com.jobwatcher.model.Vacancy;
 import org.junit.jupiter.api.Test;
@@ -33,6 +34,21 @@ class UiLogicTest {
         assertEquals("24 ч", UiLogic.formatInterval(Duration.ofDays(1)));
         assertEquals("2 ч 5 с", UiLogic.formatInterval(Duration.ofHours(2).plusSeconds(5)));
         assertEquals("2 ч 3 мин 5 с", UiLogic.formatInterval(Duration.ofHours(2).plusMinutes(3).plusSeconds(5)));
+    }
+
+    @Test
+    void formatsEffectiveIntervalAsValidInputWithoutRounding() {
+        assertEquals("", UiLogic.intervalEditText(null));
+        assertEditableInterval("2d", Duration.ofDays(2));
+        assertEditableInterval("12h", Duration.ofHours(12));
+        assertEditableInterval("90m", Duration.ofMinutes(90));
+        assertEditableInterval("75s", Duration.ofSeconds(75));
+    }
+
+    private static void assertEditableInterval(String expected, Duration interval) {
+        String text = UiLogic.intervalEditText(interval);
+        assertEquals(expected, text);
+        assertEquals(interval, ConfigLoader.parseInterval(text, null));
     }
 
     @Test

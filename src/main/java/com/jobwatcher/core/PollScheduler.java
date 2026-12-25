@@ -2,6 +2,7 @@ package com.jobwatcher.core;
 
 import com.jobwatcher.config.AppConfig;
 import com.jobwatcher.config.ConfigLoader;
+import com.jobwatcher.config.LocalIntervalWriter;
 import com.jobwatcher.model.StoredVacancy;
 
 import java.io.IOException;
@@ -79,7 +80,8 @@ public final class PollScheduler implements AutoCloseable {
                 cycle(false, warning);
             } else {
                 scheduleIfIdle();
-                emit(warning == null ? "Готово" : warning);
+                emit(warning != null ? warning : config.categories().isEmpty()
+                        ? "Нет категорий — добавьте categories в config.local.yaml" : "Готово");
             }
         } catch (IOException | RuntimeException ex) {
             if (closed) return;
@@ -146,6 +148,52 @@ public final class PollScheduler implements AutoCloseable {
                 : formatInterval(override);
         log.accept("Автообновление: " + selection + (duringRun ? " (после текущего цикла)" : ""));
         if (replan) submit(() -> emit(status));
+    }
+
+    public void setIntervalText(String text) {
+        // Запись и загрузка конфига выполняются тем же потоком, что и опрос.
+        submit(() -> applyIntervalText(text));
+    }
+
+    private void applyIntervalText(String text) {
+        if (closed) return;
+        Duration requested;
+        try {
+            requested = ConfigLoader.parseInterval(text == null ? "" : text, null);
+        } catch (IllegalArgumentException ex) {
+            logAndEmit("Некорректный интервал: используйте, например, 30m, 1h30m или 1d");
+            return;
+        }
+        if (!ConfigLoader.isYaml(configPath)) {
+            synchronized (this) {
+                intervalOverride = requested;
+                scheduleIfIdle();
+            }
+            logAndEmit("Автообновление: " + formatInterval(requested) + " — только до перезапуска (конфиг JSON)");
+            return;
+        }
+        try {
+            // Сначала проверяем текущие настройки; не редактируем заведомо повреждённый YAML.
+            ConfigLoader.load(configPath);
+            LocalIntervalWriter.write(configPath, text);
+            AppConfig loaded = ConfigLoader.load(configPath);
+            List<StoredVacancy> reloaded = config == null || !loaded.dataDir().equals(config.dataDir())
+                    ? PollEngine.store(loaded).load() : vacancies;
+            installConfig(loaded);
+            vacancies = reloaded;
+            synchronized (this) {
+                intervalOverride = null;
+                scheduleIfIdle();
+            }
+            logAndEmit("Автообновление: " + formatInterval(loaded.interval()) + " — сохранено в config.local.yaml");
+        } catch (IOException | RuntimeException ex) {
+            logAndEmit("Автообновление: не удалось сохранить или перечитать личный конфиг; текущий интервал не изменён");
+        }
+    }
+
+    private void logAndEmit(String message) {
+        log.accept(message);
+        emit(message);
     }
 
     private static String formatInterval(Duration interval) {

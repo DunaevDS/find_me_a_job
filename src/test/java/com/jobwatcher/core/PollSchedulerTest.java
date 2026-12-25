@@ -1,6 +1,7 @@
 package com.jobwatcher.core;
 
 import com.jobwatcher.config.AppConfig;
+import com.jobwatcher.config.ConfigLoader;
 import com.jobwatcher.model.Vacancy;
 import com.jobwatcher.source.VacancySource;
 import org.junit.jupiter.api.Test;
@@ -338,6 +339,234 @@ class PollSchedulerTest {
             assertTrue(logs.stream().noneMatch(line -> line.contains("broken")),
                     "сырой YAML не должен попадать в журнал: " + logs);
         }
+    }
+
+    @Test
+    void intervalTextOnYamlWritesLocalReloadsConfigClearsOverrideAndReplansWhileIdle() throws Exception {
+        Path config = writeYamlConfig("12h");
+        Path local = writeLocalPolling();
+        String commonBefore = Files.readString(config);
+        String localBefore = Files.readString(local);
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var initial = await(state -> state.nextUpdate() != null);
+            assertEquals(Duration.ofHours(12), initial.interval());
+            assertEquals(Duration.ofHours(12), ConfigLoader.load(config).interval());
+
+            var override = Duration.ofMinutes(30);
+            scheduler.setIntervalOverride(override);
+            var overridden = await(state -> override.equals(state.intervalOverride()));
+            assertEquals(override, overridden.interval());
+
+            var beforeSave = Instant.now();
+            scheduler.setIntervalText("1h30m");
+            var saved = await(state -> state.intervalOverride() == null
+                    && state.status().contains("сохранено в config.local.yaml"));
+            assertEquals(Duration.ofMinutes(90), saved.interval());
+            assertEquals(temp.resolve("data"), saved.dataDir());
+            assertFalse(saved.running());
+            assertFalse(saved.nextUpdate().isBefore(beforeSave.plus(Duration.ofMinutes(90))),
+                    "таймер должен пересчитаться от нового интервала сразу: " + saved.nextUpdate());
+            assertTrue(saved.nextUpdate().isAfter(overridden.nextUpdate()));
+
+            assertTrue(logs.contains("Автообновление: 1 ч 30 мин — сохранено в config.local.yaml"), logs.toString());
+            assertEquals(commonBefore, Files.readString(config), "общий config.yaml не должен изменяться");
+            String localAfter = Files.readString(local);
+            assertFalse(localAfter.equals(localBefore));
+            assertTrue(localAfter.contains("1h30m"), localAfter);
+            assertTrue(localAfter.contains("concurrency: 2"), "остальные локальные настройки должны сохраниться: " + localAfter);
+            assertTrue(localAfter.contains("# Личные настройки"), "комментарии локального конфига должны сохраниться: " + localAfter);
+            var reloaded = ConfigLoader.load(config);
+            assertEquals(Duration.ofMinutes(90), reloaded.interval());
+            assertEquals(2, reloaded.polling().concurrency());
+            assertTrue(queries.isEmpty());
+            assertFalse(logs.contains("Старт цикла опроса"));
+        }
+    }
+
+    @Test
+    void invalidIntervalTextLeavesOverrideConfigAndTimerUnchanged() throws Exception {
+        Path config = writeYamlConfig("12h");
+        Path local = writeLocalPolling();
+        String commonBefore = Files.readString(config);
+        String localBefore = Files.readString(local);
+        String message = "Некорректный интервал: используйте, например, 30m, 1h30m или 1d";
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            await(state -> state.nextUpdate() != null);
+            var override = Duration.ofMinutes(30);
+            scheduler.setIntervalOverride(override);
+            var overridden = await(state -> override.equals(state.intervalOverride()));
+
+            for (String invalid : List.of("", "  ", "abc", "0m", "-5m", "10x")) {
+                scheduler.setIntervalText(invalid);
+                var state = await(s -> message.equals(s.status()));
+                assertEquals(override, state.interval(), "текст: " + invalid);
+                assertEquals(override, state.intervalOverride(), "текст: " + invalid);
+                assertEquals(overridden.nextUpdate(), state.nextUpdate(), "текст: " + invalid);
+                assertFalse(state.running());
+            }
+            scheduler.setIntervalText(null);
+            var afterNull = await(s -> message.equals(s.status()));
+            assertEquals(override, afterNull.interval());
+            assertEquals(override, afterNull.intervalOverride());
+            assertEquals(overridden.nextUpdate(), afterNull.nextUpdate());
+
+            assertTrue(logs.stream().anyMatch(message::equals), logs.toString());
+            assertEquals(commonBefore, Files.readString(config));
+            assertEquals(localBefore, Files.readString(local));
+            assertEquals(Duration.ofHours(12), ConfigLoader.load(config).interval());
+            assertTrue(queries.isEmpty());
+            assertFalse(logs.contains("Старт цикла опроса"));
+        }
+    }
+
+    @Test
+    void intervalTextRejectsBrokenLocalYamlWithoutRewritingItOrChangingInterval() throws Exception {
+        Path config = writeYamlConfig("12h");
+        Path local = writeLocalPolling();
+        String commonBefore = Files.readString(config);
+        String message = "Автообновление: не удалось сохранить или перечитать личный конфиг; текущий интервал не изменён";
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+            assertEquals(Duration.ofHours(12), ready.interval());
+
+            String broken = """
+                    # Личные настройки
+                    polling:
+                      concurrency: [broken
+                    """;
+            Files.writeString(local, broken);
+            scheduler.setIntervalText("45m");
+            var state = await(s -> message.equals(s.status()));
+
+            assertEquals(Duration.ofHours(12), state.interval());
+            assertNull(state.intervalOverride());
+            assertFalse(state.running());
+            assertNotNull(state.nextUpdate());
+            assertEquals(ready.nextUpdate(), state.nextUpdate(), "неудачная запись не должна перепланировать таймер");
+            assertEquals(broken, Files.readString(local), "повреждённый локальный YAML не должен переписываться");
+            assertEquals(commonBefore, Files.readString(config));
+            assertTrue(logs.contains(message), logs.toString());
+            assertTrue(logs.stream().noneMatch(line -> line.contains("[broken")),
+                    "сырой YAML не должен попадать в журнал: " + logs);
+            assertTrue(queries.isEmpty());
+            assertFalse(logs.contains("Старт цикла опроса"));
+        }
+    }
+
+    @Test
+    void intervalTextQueuedDuringCycleIsWrittenAndAppliedAfterInFlightRun() throws Exception {
+        Path config = writeYamlConfig("12h");
+        Path local = temp.resolve("config.local.yaml");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        VacancySource blockingSource = (site, query, userAgent) -> {
+            queries.add(query);
+            entered.countDown();
+            if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Цикл не разблокирован");
+            return List.of();
+        };
+        try (var scheduler = schedulerFor(config, Map.of("hh", blockingSource))) {
+            scheduler.start();
+            await(state -> state.nextUpdate() != null);
+            scheduler.refreshNow();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            await(PollScheduler.State::running);
+
+            scheduler.setIntervalText("45m");
+            assertFalse(Files.exists(local), "запись локального конфига должна ждать завершения текущего цикла");
+            assertTrue(logs.stream().noneMatch(line -> line.contains("сохранено в config.local.yaml")), logs.toString());
+
+            var beforeRelease = Instant.now();
+            release.countDown();
+            var finished = await(s -> !s.running() && s.intervalOverride() == null
+                    && Duration.ofMinutes(45).equals(s.interval())
+                    && s.status().contains("сохранено в config.local.yaml"));
+            assertEquals(Duration.ofMinutes(45), finished.interval());
+            assertFalse(finished.nextUpdate().isBefore(beforeRelease.plus(Duration.ofMinutes(45))),
+                    "следующий опрос должен планироваться от нового интервала после цикла: " + finished.nextUpdate());
+            assertTrue(logs.contains("Автообновление: 45 мин — сохранено в config.local.yaml"), logs.toString());
+            assertTrue(Files.exists(local));
+            assertTrue(Files.readString(local).contains("45m"));
+            assertEquals(Duration.ofMinutes(45), ConfigLoader.load(config).interval());
+            assertEquals(List.of("java"), queries);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void intervalTextOnLegacyJsonIsInMemoryOnlyAndSurvivesReload() throws Exception {
+        configure("12h", "data", List.of("java"), List.of(site("hh", true)));
+        Path config = temp.resolve("config.json");
+        Path local = temp.resolve("config.local.yaml");
+        String jsonBefore = Files.readString(config);
+        var override = Duration.ofMinutes(30);
+        try (var scheduler = scheduler(Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var initial = await(state -> state.nextUpdate() != null);
+            assertEquals(Duration.ofHours(12), initial.interval());
+            assertNull(initial.intervalOverride());
+
+            var beforeSave = Instant.now();
+            scheduler.setIntervalText("30m");
+            var changed = await(state -> override.equals(state.intervalOverride())
+                    && state.status().equals("Автообновление: 30 мин — только до перезапуска (конфиг JSON)"));
+            assertEquals(override, changed.interval());
+            assertNull(changed.lastUpdate());
+            assertFalse(changed.running());
+            assertFalse(changed.nextUpdate().isBefore(beforeSave.plus(override)),
+                    "таймер должен пересчитаться сразу в памяти: " + changed.nextUpdate());
+            assertTrue(logs.contains("Автообновление: 30 мин — только до перезапуска (конфиг JSON)"), logs.toString());
+            assertEquals(jsonBefore, Files.readString(config), "config.json не должен переписываться");
+            assertFalse(Files.exists(local), "в JSON-режиме config.local.yaml не создаётся");
+
+            scheduler.refreshNow();
+            var afterReload = await(state -> !state.running() && state.lastUpdate() != null);
+            assertEquals(override, afterReload.interval());
+            assertEquals(override, afterReload.intervalOverride());
+            assertEquals("Обновлено", afterReload.status());
+            assertEquals(jsonBefore, Files.readString(config));
+            assertFalse(Files.exists(local));
+            assertEquals(List.of("hh:java"), queries);
+        }
+    }
+
+    private Path writeYamlConfig(String interval) throws IOException {
+        Path config = temp.resolve("config.yaml");
+        Files.writeString(config, """
+                # Общий конфиг с комментариями.
+                interval: %s   # плановый интервал
+                runOnStart: false
+                categories:
+                  - id: java
+                    queries:
+                      - text: java
+                        expandLevels: false
+                sites:
+                  - {type: hh, enabled: true, url: "https://example.test/"}
+                notifications:
+                  windowsToast: false
+                storage:
+                  dataDir: data
+                """.formatted(interval));
+        return config;
+    }
+
+    private Path writeLocalPolling() throws IOException {
+        Path local = temp.resolve("config.local.yaml");
+        Files.writeString(local, """
+                # Личные настройки
+                polling:
+                  concurrency: 2
+                """);
+        return local;
+    }
+
+    private PollScheduler schedulerFor(Path config, Map<String, VacancySource> sources) {
+        return new PollScheduler(config, states::add, logs::add, new PollEngine(logs::add, sources));
     }
 
     private PollScheduler scheduler(Map<String, VacancySource> sources) {

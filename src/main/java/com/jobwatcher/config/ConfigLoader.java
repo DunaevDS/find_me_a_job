@@ -50,7 +50,7 @@ public final class ConfigLoader {
     private static final String DEFAULT_YAML = "/default-config.yaml";
     private static final String DEFAULT_JSON = "/default-config.json";
     private static final String LOCAL_YAML = "config.local.yaml";
-    private static final Pattern INTERVAL = Pattern.compile("([0-9]+)([smhd])");
+    private static final Pattern INTERVAL_TOKEN = Pattern.compile("\\p{javaWhitespace}*([0-9]+)(mi?|ss?|h|d)");
     private static final Pattern ENV_REFERENCE = Pattern.compile("\\$\\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)}");
     private static final String USER_AGENT = "JobWatcher/1.0 (job-watcher@users.noreply.github.com)";
     private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JavaTimeModule())
@@ -102,7 +102,7 @@ public final class ConfigLoader {
         }
         if (!yaml) return bind(tree, path, envResolver, List.of(), "", true);
 
-        Path local = path.resolveSibling(LOCAL_YAML);
+        Path local = localConfigPath(path);
         if (path.equals(local)) return bind(tree, path, envResolver, List.of(), "", false);
         ObjectNode overlay;
         try (var stream = Files.newInputStream(local)) {
@@ -130,9 +130,15 @@ public final class ConfigLoader {
         return stream;
     }
 
-    private static boolean isYaml(Path path) {
-        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+    public static boolean isYaml(Path path) {
+        Path fileName = path.getFileName();
+        if (fileName == null) return false;
+        String name = fileName.toString().toLowerCase(Locale.ROOT);
         return name.endsWith(".yaml") || name.endsWith(".yml");
+    }
+
+    public static Path localConfigPath(Path path) {
+        return absolute(path).resolveSibling(LOCAL_YAML);
     }
 
     private static ObjectNode readTree(InputStream stream, boolean yaml, String error, boolean allowEmpty) throws IOException {
@@ -229,6 +235,9 @@ public final class ConfigLoader {
         var env = new EnvExpansion(Objects.requireNonNull(envResolver));
         try {
             if (overlay != null) mergeYaml(tree, overlay, env);
+            if (tree.get("ui") instanceof ObjectNode ui && ui.hasNonNull("intervalPresets")) {
+                ui.remove("intervalOptionsMinutes");
+            }
             return convert(MAPPER.treeToValue(env.expand(tree), RawConfig.class), path, warnings, legacyJson);
         } catch (JsonProcessingException ex) {
             throw new IOException("Некорректный конфиг: проверьте типы значений" + context);
@@ -279,16 +288,26 @@ public final class ConfigLoader {
                 if (minutes <= 0) throw new IllegalArgumentException("intervalMinutes должен быть больше нуля");
                 return bounded(Duration.ofMinutes(minutes));
             }
-            var matcher = INTERVAL.matcher(interval.strip().toLowerCase(Locale.ROOT));
-            if (!matcher.matches()) throw new IllegalArgumentException("interval: ожидается положительное число с суффиксом s/m/h/d");
-            long value = Long.parseLong(matcher.group(1));
-            if (value == 0) throw new IllegalArgumentException("interval должен быть больше нуля");
-            return bounded(switch (matcher.group(2)) {
-                case "s" -> Duration.ofSeconds(value);
-                case "m" -> Duration.ofMinutes(value);
-                case "h" -> Duration.ofHours(value);
-                default -> Duration.ofDays(value);
-            });
+            String text = interval.strip().toLowerCase(Locale.ROOT);
+            var matcher = INTERVAL_TOKEN.matcher(text);
+            Duration result = Duration.ZERO;
+            int position = 0;
+            while (position < text.length()) {
+                matcher.region(position, text.length());
+                if (!matcher.lookingAt()) {
+                    throw new IllegalArgumentException("interval: ожидаются числа с суффиксами d, h, m/mi, s/ss, например 1h30m");
+                }
+                long value = Long.parseLong(matcher.group(1));
+                result = result.plus(switch (matcher.group(2)) {
+                    case "s", "ss" -> Duration.ofSeconds(value);
+                    case "m", "mi" -> Duration.ofMinutes(value);
+                    case "h" -> Duration.ofHours(value);
+                    default -> Duration.ofDays(value);
+                });
+                position = matcher.end();
+            }
+            if (result.isZero()) throw new IllegalArgumentException("interval должен быть больше нуля");
+            return bounded(result);
         } catch (ArithmeticException | NumberFormatException ex) {
             throw new IllegalArgumentException("Слишком большой interval", ex);
         }
@@ -390,14 +409,25 @@ public final class ConfigLoader {
     private static AppConfig.UiSettings uiSettings(RawUi raw) {
         var defaults = AppConfig.UiSettings.defaults();
         if (raw == null) return defaults;
-        var intervals = raw.intervalOptionsMinutes() == null ? defaults.intervalOptionsMinutes()
-                : list(raw.intervalOptionsMinutes()).stream().distinct().toList();
+        int logMaxLines = bounded("ui.logMaxLines", raw.logMaxLines(), defaults.logMaxLines(), 1, 10_000);
+        int windowWidth = bounded("ui.windowWidth", raw.windowWidth(), defaults.windowWidth(), 400, 4000);
+        int windowHeight = bounded("ui.windowHeight", raw.windowHeight(), defaults.windowHeight(), 400, 4000);
+        if (raw.intervalPresets() != null) {
+            var presets = list(raw.intervalPresets()).stream().map(String::strip).distinct().toList();
+            var intervals = presets.stream().map(preset -> parseInterval(preset, null))
+                    .filter(duration -> duration.toSeconds() % 60 == 0 && duration.toMinutes() <= Integer.MAX_VALUE)
+                    .map(duration -> (int) duration.toMinutes()).distinct().toList();
+            return new AppConfig.UiSettings(intervals, logMaxLines, windowWidth, windowHeight, presets);
+        }
+        if (raw.intervalOptionsMinutes() == null) {
+            return new AppConfig.UiSettings(defaults.intervalOptionsMinutes(), logMaxLines, windowWidth, windowHeight,
+                    defaults.intervalPresets());
+        }
+        var intervals = list(raw.intervalOptionsMinutes()).stream().distinct().toList();
         if (intervals.stream().anyMatch(minutes -> minutes <= 0)) {
             throw new IllegalArgumentException("ui.intervalOptionsMinutes: минуты должны быть положительными");
         }
-        return new AppConfig.UiSettings(intervals, bounded("ui.logMaxLines", raw.logMaxLines(), defaults.logMaxLines(), 1, 10_000),
-                bounded("ui.windowWidth", raw.windowWidth(), defaults.windowWidth(), 400, 4000),
-                bounded("ui.windowHeight", raw.windowHeight(), defaults.windowHeight(), 400, 4000));
+        return new AppConfig.UiSettings(intervals, logMaxLines, windowWidth, windowHeight);
     }
 
     private static AppConfig.NotificationSettings notificationSettings(RawNotifications raw, Map<String, JsonNode> providers) {
@@ -525,7 +555,8 @@ public final class ConfigLoader {
     private record RawHttp(Integer defaultTimeoutSeconds, String browserUserAgent, Integer retries, Integer retryDelayMs,
                            Integer maxResponseBytes, Integer hhApiPauseSeconds) { }
     private record RawPolling(Integer concurrency, Integer maxPerHost) { }
-    private record RawUi(List<Integer> intervalOptionsMinutes, Integer logMaxLines, Integer windowWidth, Integer windowHeight) { }
+    private record RawUi(List<Integer> intervalOptionsMinutes, List<String> intervalPresets, Integer logMaxLines,
+                         Integer windowWidth, Integer windowHeight) { }
     private record RawNotifications(Boolean windowsToast, Integer toastTimeoutSeconds, Integer maxToastTitles,
                                     Integer toastMaxLength, RawDelivery delivery) { }
     private record RawDelivery(Integer batchSize, JsonNode telegram, JsonNode email) { }

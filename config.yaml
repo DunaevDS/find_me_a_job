@@ -34,7 +34,7 @@ polling:
   concurrency: 8  # Общий лимит параллельных задач (1–64)
   maxPerHost: 2  # Лимит задач к одному хосту (1–16)
 ui:
-  intervalOptionsMinutes: [15, 30, 60, 120, 180, 360, 720, 1440]
+  intervalPresets: ["1h", "2h", "3h", "6h", "12h", "24h"]
   logMaxLines: 200
   windowWidth: 1200
   windowHeight: 750

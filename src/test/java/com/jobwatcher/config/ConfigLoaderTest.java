@@ -599,6 +599,7 @@ class ConfigLoaderTest {
         assertEquals(new AppConfig.HttpSettings(30, "CustomAgent/2.0", 3, 1500, 1048576, 10), loaded.http());
         assertEquals(new AppConfig.PollingSettings(6, 3), loaded.polling());
         assertEquals(List.of(60, 15, 30), loaded.ui().intervalOptionsMinutes());
+        assertEquals(List.of("60m", "15m", "30m"), loaded.ui().intervalPresets());
         assertEquals(500, loaded.ui().logMaxLines());
         assertEquals(1400, loaded.ui().windowWidth());
         assertEquals(900, loaded.ui().windowHeight());
@@ -650,6 +651,7 @@ class ConfigLoaderTest {
         assertEquals(AppConfig.HttpSettings.defaults(), defaults.http());
         assertEquals(new AppConfig.PollingSettings(8, 2), defaults.polling());
         assertEquals(AppConfig.UiSettings.defaults(), defaults.ui());
+        assertEquals(List.of("1h", "2h", "3h", "6h", "12h", "24h"), defaults.ui().intervalPresets());
         assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), defaults.notifications());
         assertTrue(defaults.windowsToast());
         var delivery = defaults.notifications().delivery();
@@ -831,6 +833,7 @@ class ConfigLoaderTest {
                 """, StandardCharsets.UTF_8);
         AppConfig partial = ConfigLoader.load(config);
         assertEquals(AppConfig.UiSettings.defaults().intervalOptionsMinutes(), partial.ui().intervalOptionsMinutes());
+        assertEquals(AppConfig.UiSettings.defaults().intervalPresets(), partial.ui().intervalPresets());
         assertEquals(200, partial.ui().logMaxLines());
         assertEquals(500, partial.ui().windowWidth());
         assertEquals(750, partial.ui().windowHeight());
@@ -840,7 +843,38 @@ class ConfigLoaderTest {
                 """, StandardCharsets.UTF_8);
         AppConfig emptyOptions = ConfigLoader.load(config);
         assertTrue(emptyOptions.ui().intervalOptionsMinutes().isEmpty());
+        assertTrue(emptyOptions.ui().intervalPresets().isEmpty());
         assertEquals(1, emptyOptions.ui().logMaxLines());
+    }
+
+    @Test
+    void loadPrefersYamlPresetsToLegacyMinutes() throws IOException {
+        Path config = tempDir.resolve("config.yml");
+        Path local = tempDir.resolve("config.local.yaml");
+        Files.writeString(config, "ui:\n  intervalOptionsMinutes: [15, 30]\n", StandardCharsets.UTF_8);
+        assertEquals(List.of("15m", "30m"), ConfigLoader.load(config).ui().intervalPresets());
+
+        Files.writeString(local, "ui:\n  intervalPresets: [15ss, 1h30mi, 2h, 2h]\n", StandardCharsets.UTF_8);
+        var ui = ConfigLoader.load(config).ui();
+        assertEquals(List.of("15ss", "1h30mi", "2h"), ui.intervalPresets());
+        assertEquals(List.of(90, 120), ui.intervalOptionsMinutes());
+
+        Files.writeString(local, "ui:\n  intervalPresets: []\n", StandardCharsets.UTF_8);
+        assertTrue(ConfigLoader.load(config).ui().intervalPresets().isEmpty());
+
+        Files.writeString(local, "ui:\n  intervalPresets: [not-an-interval]\n", StandardCharsets.UTF_8);
+        assertThrows(IOException.class, () -> ConfigLoader.load(config));
+    }
+
+    @Test
+    void localConfigPathPointsToNormalizedYamlSibling() {
+        Path config = Path.of("conf", "nested", "..", "CONFIG.YmL");
+        Path local = Path.of("conf", "config.local.yaml").toAbsolutePath().normalize();
+        assertTrue(ConfigLoader.isYaml(config));
+        assertTrue(ConfigLoader.isYaml(local));
+        assertFalse(ConfigLoader.isYaml(Path.of("config.json")));
+        assertEquals(local, ConfigLoader.localConfigPath(config));
+        assertEquals(local, ConfigLoader.localConfigPath(local));
     }
 
     @Test
@@ -1042,9 +1076,19 @@ class ConfigLoaderTest {
     }
 
     @Test
+    void parseIntervalSupportsCombinedTokensAndUnitAliases() {
+        assertEquals(Duration.ofMinutes(90), ConfigLoader.parseInterval("1h30m", null));
+        assertEquals(Duration.ofHours(26), ConfigLoader.parseInterval("1d 2h", null));
+        assertEquals(Duration.ofMinutes(45), ConfigLoader.parseInterval("45mi", null));
+        assertEquals(Duration.ofSeconds(90), ConfigLoader.parseInterval("90ss", null));
+        assertEquals(Duration.ofMinutes(30).plusSeconds(5), ConfigLoader.parseInterval(" 30MI\t5Ss ", null));
+    }
+
+    @Test
     void parseIntervalRejectsInvalidValues() {
         List<String> invalidIntervals = List.of(
                 "", " ", "12", "h", "0s", "0m", "-5m", "1.5h", "5w", "abc", "12ms",
+                "0h0mi0ss", "1h+30m", "1h 2", "1h,30m", "1h30m!", "9223372036854775s808s",
                 "99999999999999999999h", "9223372036854775807d");
         for (String invalid : invalidIntervals) {
             assertThrows(IllegalArgumentException.class,

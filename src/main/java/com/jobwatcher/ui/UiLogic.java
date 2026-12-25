@@ -32,6 +32,16 @@ final class UiLogic {
         return seconds + " с";
     }
 
+    /** Формат поля ввода: самая крупная единица, представляющая интервал без округления. */
+    static String intervalEditText(Duration duration) {
+        if (duration == null) return "";
+        long seconds = duration.getSeconds();
+        if (seconds % 86_400 == 0) return duration.toDays() + "d";
+        if (seconds % 3_600 == 0) return duration.toHours() + "h";
+        if (seconds % 60 == 0) return duration.toMinutes() + "m";
+        return seconds + "s";
+    }
+
     static Comparator<Instant> dateComparator() {
         return Comparator.nullsFirst(Comparator.naturalOrder());
     }

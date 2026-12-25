@@ -37,6 +37,7 @@ import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
+import javafx.util.StringConverter;
 
 import java.io.IOException;
 import java.net.URI;
@@ -45,7 +46,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -59,7 +59,7 @@ import java.util.function.Function;
 
 /** Узлы JavaFX создаются в потоке приложения JavaFX. */
 public final class MainView implements AutoCloseable {
-    private static final IntervalChoice FROM_CONFIG = new IntervalChoice(null, "Как в конфиге");
+    private static final String NO_CATEGORIES = "Нет категорий";
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter
             .ofPattern("dd.MM.yyyy HH:mm:ss").withZone(ZoneId.systemDefault());
 
@@ -79,7 +79,8 @@ public final class MainView implements AutoCloseable {
     private final CheckMenuButton categoryBox = new CheckMenuButton("Нет категорий");
     private final CheckMenuButton sourceBox = new CheckMenuButton("Нет источников");
     private final CheckMenuButton channelBox = new CheckMenuButton("Нет каналов");
-    private final ComboBox<IntervalChoice> intervalBox = new ComboBox<>();
+    private final ComboBox<String> intervalBox = new ComboBox<>();
+    private final Tooltip categoryTooltip = new Tooltip();
     private final Label status = new Label("Статус: ожидание");
     private final Label counts = new Label("Всего: 0 | Новые: 0 | Показано: 0");
     private final Label interval = new Label("Интервал: —");
@@ -101,6 +102,8 @@ public final class MainView implements AutoCloseable {
     private boolean initialized;
     private boolean applyingSnapshot;
     private boolean windowCentered;
+    private boolean intervalEnterPressed;
+    private String intervalEditorBaseline = "";
     private long newCount;
 
     public MainView(Path configPath, Consumer<String> openUrl) {
@@ -158,7 +161,10 @@ public final class MainView implements AutoCloseable {
     private Parent createContent() {
         FlowPane actions = flow(refresh, openConfig, openData, markViewed,
                 labeled("Автообновление:", intervalBox), labeled("Уведомления:", channelBox));
-        FlowPane filters = flow(labeled("Источники:", sourceBox), labeled("Категории:", categoryBox), onlyNew);
+        HBox categories = labeled("Категории:", categoryBox);
+        // Подсказка остаётся доступной над группой, когда меню отключено.
+        Tooltip.install(categories, categoryTooltip);
+        FlowPane filters = flow(labeled("Источники:", sourceBox), categories, onlyNew);
         FlowPane information = flow(counts, interval, lastUpdate, nextUpdate);
 
         log.setEditable(false);
@@ -198,7 +204,6 @@ public final class MainView implements AutoCloseable {
         markViewed.setOnAction(event -> runSchedulerAction("Не удалось отметить вакансии",
                 current -> current.markViewed(dataDir, UiLogic.selectedNewKeys(table.getSelectionModel().getSelectedItems()))));
 
-        Tooltip.install(categoryBox, new Tooltip("Показывать и опрашивать только отмеченные категории"));
         Tooltip.install(sourceBox, new Tooltip("Показывать и опрашивать только отмеченные источники"));
         Tooltip.install(channelBox, new Tooltip("Отправлять уведомления только через отмеченные каналы"));
         categoryBox.addChangeListener(this::applyPollSelection);
@@ -206,19 +211,32 @@ public final class MainView implements AutoCloseable {
         channelBox.addChangeListener(this::applyChannelSelection);
         onlyNew.selectedProperty().addListener((property, previous, selected) -> applyFilters());
 
-        intervalBox.setTooltip(new Tooltip("Временный интервал опроса. «Как в конфиге» использует значение из настроек. "
-                + "Выбор не меняет файл и действует до перезапуска приложения."));
-        setIntervalOptions(null);
-        intervalBox.valueProperty().addListener((property, previous, selected) -> {
-            if (applyingSnapshot || !initialized || selected == null) return;
-            applyingSnapshot = true;
-            try {
-                setIntervalOptions(selected.duration());
-            } finally {
-                applyingSnapshot = false;
+        intervalBox.setEditable(true);
+        intervalBox.setTooltip(new Tooltip("Выберите интервал или введите, например, 30m, 1h30m, 1d или 45mi и нажмите Enter."));
+        intervalBox.setConverter(new StringConverter<>() {
+            @Override public String toString(String value) { return value; }
+
+            // JavaFX автоматически фиксирует текст при потере фокуса. Применяем его только по Enter.
+            @Override public String fromString(String text) { return intervalBox.getValue(); }
+        });
+        intervalBox.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (event.getCode() == KeyCode.ENTER && !intervalBox.isShowing()) {
+                intervalEnterPressed = true;
+                event.consume();
             }
-            nextUpdate.setText("Следующее обновление: —");
-            runSchedulerAction("Не удалось изменить интервал опроса", current -> current.setIntervalOverride(selected.duration()));
+        });
+        intervalBox.addEventFilter(KeyEvent.KEY_RELEASED, event -> {
+            if (event.getCode() != KeyCode.ENTER || intervalBox.isShowing()) return;
+            boolean apply = intervalEnterPressed;
+            intervalEnterPressed = false;
+            event.consume();
+            if (apply) applyIntervalText(intervalBox.getEditor().getText());
+        });
+        intervalBox.focusedProperty().addListener((property, previous, focused) -> {
+            if (!focused) intervalEnterPressed = false;
+        });
+        intervalBox.valueProperty().addListener((property, previous, selected) -> {
+            if (selected != null && intervalBox.getItems().contains(selected)) applyIntervalText(selected);
         });
     }
 
@@ -324,15 +342,13 @@ public final class MainView implements AutoCloseable {
             if (rowsChanged) newCount = vacancies.stream().filter(StoredVacancy::isNew).count();
             if (rowsChanged || labelsChanged || filterChanged || dataDirChanged) restoreSelection(selected);
 
-            applyUiSettings(state.uiSettings(), state.intervalOverride());
-            status.setText("Статус: " + Objects.requireNonNullElse(state.status(), "—"));
+            applyUiSettings(state.uiSettings(), state.interval());
+            String schedulerStatus = Objects.requireNonNullElse(state.status(), "—");
+            status.setText("Статус: " + schedulerStatus + (state.categoryLabels().isEmpty()
+                    && !schedulerStatus.contains(NO_CATEGORIES) ? " | " + NO_CATEGORIES + " для опроса" : ""));
             lastUpdate.setText("Последнее обновление: " + formatDate(state.lastUpdate()));
-            if (Objects.equals(intervalBox.getValue().duration(), state.intervalOverride())) {
-                interval.setText("Интервал: " + UiLogic.formatInterval(state.interval()));
-                nextUpdate.setText("Следующее обновление: " + formatDate(state.nextUpdate()));
-            } else if (running) {
-                nextUpdate.setText("Следующее обновление: —");
-            }
+            interval.setText("Интервал: " + UiLogic.formatInterval(state.interval()));
+            nextUpdate.setText("Следующее обновление: " + formatDate(state.nextUpdate()));
             updateCounts();
         } finally {
             applyingSnapshot = false;
@@ -340,12 +356,10 @@ public final class MainView implements AutoCloseable {
         }
     }
 
-    private void applyUiSettings(UiSettings settings, Duration override) {
+    private void applyUiSettings(UiSettings settings, Duration effectiveInterval) {
         UiSettings previous = uiSettings;
         uiSettings = settings;
-        if (!initialized || !previous.intervalOptionsMinutes().equals(settings.intervalOptionsMinutes())) {
-            setIntervalOptions(initialized ? intervalBox.getValue().duration() : override);
-        }
+        updateIntervalEditor(settings.intervalPresets(), UiLogic.intervalEditText(effectiveInterval));
         if (previous.logMaxLines() != settings.logMaxLines()) trimLog();
         boolean resize = !initialized || previous.windowWidth() != settings.windowWidth()
                 || previous.windowHeight() != settings.windowHeight();
@@ -363,19 +377,26 @@ public final class MainView implements AutoCloseable {
         }
     }
 
-    private void setIntervalOptions(Duration selection) {
-        var choices = new ArrayList<IntervalChoice>();
-        choices.add(FROM_CONFIG);
-        for (Duration option : UiLogic.intervalOptions(uiSettings, selection)) {
-            if (option != null) choices.add(intervalChoice(option));
+    private void updateIntervalEditor(List<String> presets, String effectiveText) {
+        var editor = intervalBox.getEditor();
+        String oldText = editor.getText();
+        boolean dirty = !Objects.equals(oldText, intervalEditorBaseline);
+        int anchor = editor.getAnchor();
+        int caret = editor.getCaretPosition();
+        if (!intervalBox.getItems().equals(presets)) intervalBox.getItems().setAll(presets);
+        if (!Objects.equals(intervalBox.getValue(), effectiveText)) intervalBox.setValue(effectiveText);
+        String nextText = dirty ? oldText : effectiveText;
+        if (!Objects.equals(editor.getText(), nextText)) {
+            editor.setText(nextText);
+            if (dirty) editor.selectRange(anchor, caret);
         }
-        IntervalChoice selected = selection == null ? FROM_CONFIG : intervalChoice(selection);
-        if (!intervalBox.getItems().equals(choices)) intervalBox.getItems().setAll(choices);
-        intervalBox.setValue(selected);
+        if (!dirty) intervalEditorBaseline = effectiveText;
     }
 
-    private static IntervalChoice intervalChoice(Duration duration) {
-        return new IntervalChoice(duration, UiLogic.formatInterval(duration));
+    private void applyIntervalText(String text) {
+        if (applyingSnapshot || !initialized || closed || scheduler == null) return;
+        intervalEditorBaseline = text;
+        runSchedulerAction("Не удалось изменить интервал опроса", current -> current.setIntervalText(text));
     }
 
     private void applyPollSelection() {
@@ -501,8 +522,11 @@ public final class MainView implements AutoCloseable {
         markViewed.setDisable(scheduler == null || dataDir == null || running
                 || table.getSelectionModel().getSelectedItems().stream().noneMatch(StoredVacancy::isNew));
         openData.setDisable(dataDir == null);
-        categoryBox.setDisable(scheduler == null || !initialized);
-        sourceBox.setDisable(scheduler == null || !initialized);
+        boolean categoriesEmpty = categoryBox.getItems().isEmpty();
+        categoryBox.setDisable(scheduler == null || !initialized || categoriesEmpty);
+        categoryTooltip.setText(categoriesEmpty ? NO_CATEGORIES + " — добавьте categories в config.local.yaml"
+                : "Показывать и опрашивать только отмеченные категории");
+        sourceBox.setDisable(scheduler == null || !initialized || sourceBox.getItems().isEmpty());
         channelBox.setDisable(scheduler == null || !initialized || channelBox.getItems().isEmpty());
         intervalBox.setDisable(scheduler == null || !initialized);
     }
@@ -517,8 +541,4 @@ public final class MainView implements AutoCloseable {
     }
 
     private record Selection(Set<String> keys, String focusedKey) { }
-
-    private record IntervalChoice(Duration duration, String label) {
-        @Override public String toString() { return label; }
-    }
 }

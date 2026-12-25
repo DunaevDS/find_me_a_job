@@ -97,11 +97,21 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         }
     }
 
-    public record UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight) {
-        public UiSettings { intervalOptionsMinutes = List.copyOf(intervalOptionsMinutes); }
+    public record UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight,
+                             List<String> intervalPresets) {
+        public UiSettings {
+            intervalOptionsMinutes = List.copyOf(intervalOptionsMinutes);
+            intervalPresets = List.copyOf(intervalPresets);
+        }
+
+        public UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight) {
+            this(intervalOptionsMinutes, logMaxLines, windowWidth, windowHeight,
+                    intervalOptionsMinutes.stream().map(minutes -> minutes + "m").toList());
+        }
 
         public static UiSettings defaults() {
-            return new UiSettings(List.of(15, 30, 60, 120, 180, 360, 720, 1440), 200, 1200, 750);
+            return new UiSettings(List.of(60, 120, 180, 360, 720, 1440), 200, 1200, 750,
+                    List.of("1h", "2h", "3h", "6h", "12h", "24h"));
         }
     }
 
