@@ -126,6 +126,71 @@ class LocalIntervalWriterTest {
         assertFalse(Files.exists(local()));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "'true'", "\"true\""})
+    void replacesOnlyTopLevelRunOnStart(String old) throws IOException {
+        String header = "\uFEFF# 🔔 Личные настройки\r\nsection:\r\n  runOnStart: true\r\ninterval: 12h\r\n";
+        Files.writeString(local(), header + "'runOnStart' :  " + old + "  # комментарий");
+
+        LocalIntervalWriter.writeRunOnStart(main(), false);
+
+        assertContents(header + "'runOnStart' :  " + old.replace("true", "false") + "  # комментарий");
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void appendsRunOnStartAsBooleanWithoutChangingCommonFile() throws IOException {
+        Path main = Files.writeString(main(), "runOnStart: false\n");
+
+        LocalIntervalWriter.writeRunOnStart(main, true);
+
+        assertContents("runOnStart: true\n");
+        assertEquals("runOnStart: false\n", Files.readString(main));
+        assertNoTemporaryFiles();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"runOnStart: [true]\n", "runOnStart: true\n'runOnStart': false\n"})
+    void refusesUnsafeRunOnStartWithoutChangingFile(String before) throws IOException {
+        Files.writeString(local(), before);
+
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeRunOnStart(main(), false));
+
+        assertContents(before);
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void rollsBackExistingOrNewLocalFileIfReloadFails() throws IOException {
+        String before = "\uFEFF# настройки\r\nrunOnStart: true # запуск";
+        Files.writeString(local(), before);
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeRunOnStart(main(), false, () -> {
+            assertContents(before.replace("true", "false"));
+            throw new IOException();
+        }));
+        assertContents(before);
+
+        Files.delete(local());
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeRunOnStart(main(), false, () -> {
+            assertContents("runOnStart: false\n");
+            throw new IOException();
+        }));
+        assertFalse(Files.exists(local()));
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void doesNotOverwriteConcurrentChangeWhenRollingBack() throws IOException {
+        String concurrent = "# Изменено извне\nrunOnStart: true\n";
+        assertThrows(LocalIntervalWriter.RollbackException.class,
+                () -> LocalIntervalWriter.writeRunOnStart(main(), false, () -> {
+                    Files.writeString(local(), concurrent);
+                    throw new IOException();
+                }));
+        assertContents(concurrent);
+        assertNoTemporaryFiles();
+    }
+
     private Path main() {
         return directory.resolve("config.yaml");
     }

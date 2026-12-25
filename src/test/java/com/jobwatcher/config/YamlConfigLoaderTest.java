@@ -303,6 +303,33 @@ class YamlConfigLoaderTest {
     }
 
     @Test
+    void localTelegramChatIdsScalarReplacesCommonArrayBeforeEnvironmentExpansion() throws IOException {
+        Path config = write("config.yaml", """
+                notifications:
+                  delivery:
+                    telegram:
+                      enabled: true
+                      botToken: "123:private-token"
+                      chatIds: ["${COMMON_CHAT_ID}"]
+                """);
+        write("config.local.yaml", """
+                notifications:
+                  delivery:
+                    telegram:
+                      chatIds: "${LOCAL_CHAT_IDS}"
+                """);
+
+        var delivery = ConfigLoader.load(config, name -> {
+            assertEquals("LOCAL_CHAT_IDS", name);
+            return " -10042, , @local_channel ";
+        }).notifications().delivery();
+
+        assertEquals(List.of("-10042", "@local_channel"), delivery.telegram().chatIds());
+        assertEquals(Map.of("telegram", "Telegram"), delivery.channelLabels());
+        assertTrue(delivery.warnings().isEmpty());
+    }
+
+    @Test
     void resolvesKnownEmailProvidersFromCommonPresetsWithLocalCredentials() throws IOException {
         record Preset(String provider, String host, int port, String security) { }
         List<Preset> presets = List.of(

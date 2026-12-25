@@ -534,6 +534,137 @@ class PollSchedulerTest {
         }
     }
 
+    @Test
+    void runOnStartToggleDoesNotPollAndFalseSurvivesRestart() throws Exception {
+        Path config = writeYamlConfig("12h");
+        String common = Files.readString(config).replace("runOnStart: false", "runOnStart: true");
+        Files.writeString(config, common);
+        Path local = writeLocalPolling();
+        String localBefore = Files.readString(local) + "runOnStart: 'false' # ручной запуск\n";
+        Files.writeString(local, localBefore);
+
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+            assertFalse(ready.runOnStart());
+            assertNull(ready.lastUpdate());
+            assertTrue(queries.isEmpty());
+
+            scheduler.setRunOnStart(true);
+            var enabled = await(state -> state.status().startsWith("Обновление при старте: включено"));
+            assertTrue(enabled.runOnStart());
+            assertTrue(ConfigLoader.load(config).runOnStart());
+            assertEquals(ready.nextUpdate(), enabled.nextUpdate());
+            assertEquals(localBefore.replace("'false'", "'true'"), Files.readString(local));
+            assertNull(enabled.lastUpdate());
+            assertTrue(queries.isEmpty());
+
+            scheduler.setRunOnStart(false);
+            var disabled = await(state -> state.status().startsWith("Обновление при старте: выключено"));
+            assertFalse(disabled.runOnStart());
+            assertEquals(ready.nextUpdate(), disabled.nextUpdate());
+            assertEquals(localBefore, Files.readString(local));
+            assertEquals(common, Files.readString(config));
+        }
+
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var restarted = await(state -> state.nextUpdate() != null);
+            assertFalse(restarted.runOnStart());
+            assertNull(restarted.lastUpdate());
+            assertTrue(queries.isEmpty());
+
+            Files.writeString(local, localBefore.replace("'false'", "'true'"));
+            scheduler.refreshNow();
+            var reloaded = await(state -> !state.running() && state.lastUpdate() != null);
+            assertTrue(reloaded.runOnStart());
+            assertEquals(List.of("hh:java"), queries);
+        }
+    }
+
+    @Test
+    void runOnStartToggleRollsBackWhenNewDataDirectoryCannotBeLoaded() throws Exception {
+        Path config = writeYamlConfig("12h");
+        Path local = writeLocalPolling();
+        String before = Files.readString(local);
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+
+            Files.createFile(temp.resolve("not-a-directory"));
+            String common = Files.readString(config).replace("dataDir: data", "dataDir: not-a-directory");
+            Files.writeString(config, common);
+            scheduler.setRunOnStart(true);
+
+            var failed = await(state -> state.status().startsWith("Обновление при старте: не удалось"));
+            assertFalse(failed.runOnStart());
+            assertEquals(ready.dataDir(), failed.dataDir());
+            assertEquals(ready.nextUpdate(), failed.nextUpdate());
+            assertEquals(before, Files.readString(local));
+            assertEquals(common, Files.readString(config));
+            assertTrue(queries.isEmpty());
+        }
+    }
+
+    @Test
+    void runOnStartToggleWaitsForCurrentCycleAndInstallsReloadedConfigWithoutPollingAgain() throws Exception {
+        Path config = writeYamlConfig("12h");
+        Path local = temp.resolve("config.local.yaml");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        VacancySource blockingSource = (site, query, userAgent) -> {
+            queries.add(query);
+            entered.countDown();
+            if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Цикл не разблокирован");
+            return List.of();
+        };
+        try (var scheduler = schedulerFor(config, Map.of("hh", blockingSource))) {
+            scheduler.start();
+            await(state -> state.nextUpdate() != null);
+            scheduler.refreshNow();
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            await(PollScheduler.State::running);
+
+            writeYamlConfig("8h");
+            scheduler.setRunOnStart(true);
+            assertFalse(Files.exists(local));
+            release.countDown();
+
+            var finished = await(state -> !state.running() && state.lastUpdate() != null);
+            assertFalse(finished.runOnStart());
+            assertEquals(Duration.ofHours(12), finished.interval());
+            var saved = await(state -> state.status().startsWith("Обновление при старте: включено"));
+            assertTrue(saved.runOnStart());
+            assertEquals(Duration.ofHours(8), saved.interval());
+            assertEquals(finished.lastUpdate(), saved.lastUpdate());
+            assertTrue(saved.nextUpdate().isBefore(finished.nextUpdate()));
+            assertEquals("runOnStart: true\n", Files.readString(local));
+            assertEquals(List.of("java"), queries);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void runOnStartToggleRejectsLegacyJsonWithoutChangingStateOrFiles() throws Exception {
+        configure("12h", "data", List.of("java"), List.of(site("hh", true)));
+        Path config = temp.resolve("config.json");
+        String before = Files.readString(config);
+        try (var scheduler = scheduler(Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+            scheduler.setRunOnStart(true);
+
+            var rejected = await(state -> state.status().startsWith("Обновление при старте:"));
+            assertTrue(rejected.status().contains("только для YAML"));
+            assertFalse(rejected.runOnStart());
+            assertEquals(ready.nextUpdate(), rejected.nextUpdate());
+            assertEquals(before, Files.readString(config));
+            assertFalse(Files.exists(temp.resolve("config.local.yaml")));
+            assertTrue(queries.isEmpty());
+        }
+    }
+
     private Path writeYamlConfig(String interval) throws IOException {
         Path config = temp.resolve("config.yaml");
         Files.writeString(config, """

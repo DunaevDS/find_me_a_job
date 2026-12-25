@@ -3,7 +3,7 @@
 # Отступы — пробелами. Строки с YAML-спецсимволами заключайте в кавычки.
 
 interval: 12h  # Например: 30m, 2h, 1d
-runOnStart: true
+runOnStart: true  # Опрос сразу при запуске. Галочка «Обновлять при старте» сохраняет выбор в config.local.yaml.
 # Категории и levelWords задаются в config.local.yaml.
 # Городские параметры сайтов добавляются в config.local.yaml по ключу type.
 # maxParallel (1–16) переопределяет polling.maxPerHost; общий лимит по-прежнему действует.

@@ -94,7 +94,7 @@ public final class ConfigLoader {
         if (Files.notExists(path)) {
             Files.createDirectories(path.getParent());
             try (var stream = resource(yaml ? DEFAULT_YAML : DEFAULT_JSON)) { Files.copy(stream, path); }
-            throw new IOException("Создан пример конфига: " + path + ". Проверьте настройки и повторите запуск или нажмите «Refresh».");
+            throw new IOException("Создан пример конфига: " + path + ". Проверьте настройки и повторите запуск или нажмите «Обновить список».");
         }
         ObjectNode tree;
         try (var stream = Files.newInputStream(path)) {
@@ -449,7 +449,9 @@ public final class ConfigLoader {
     private static AppConfig.TelegramSettings telegramSettings(JsonNode raw) {
         var defaults = AppConfig.TelegramSettings.defaults();
         if (!channelEnabled(raw)) return defaults;
-        return new AppConfig.TelegramSettings(true, text(raw, "botToken", defaults.botToken()), strings(raw, "chatIds"),
+        JsonNode ids = raw.path("chatIds");
+        List<String> chatIds = ids.isTextual() ? List.of(ids.textValue().split(",", -1)) : strings(raw, "chatIds");
+        return new AppConfig.TelegramSettings(true, text(raw, "botToken", defaults.botToken()), chatIds,
                 text(raw, "apiBase", defaults.apiBase()), integer(raw, "timeoutSeconds", defaults.timeoutSeconds()));
     }
 

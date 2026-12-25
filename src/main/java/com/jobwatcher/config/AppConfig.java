@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -160,8 +161,8 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_:-]+");
 
         public TelegramSettings {
-            chatIds = immutableList(chatIds);
-            chatIds = chatIds.stream().filter(id -> id != null && !id.isBlank()).map(String::strip).toList();
+            chatIds = chatIds == null || chatIds.stream().anyMatch(Objects::isNull) ? List.of()
+                    : chatIds.stream().map(String::strip).filter(id -> !id.isEmpty()).toList();
         }
 
         public static TelegramSettings defaults() {

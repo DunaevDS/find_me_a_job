@@ -20,6 +20,8 @@ import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.SelectionMode;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TableCell;
@@ -41,6 +43,7 @@ import javafx.util.StringConverter;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
@@ -54,12 +57,14 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** Узлы JavaFX создаются в потоке приложения JavaFX. */
 public final class MainView implements AutoCloseable {
     private static final String NO_CATEGORIES = "Нет категорий";
+    private static final String RUN_ON_START_STATUS_PREFIX = "Обновление при старте";
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter
             .ofPattern("dd.MM.yyyy HH:mm:ss").withZone(ZoneId.systemDefault());
 
@@ -71,11 +76,13 @@ public final class MainView implements AutoCloseable {
     private final SortedList<StoredVacancy> sortedRows = new SortedList<>(filteredRows);
     private final TableView<StoredVacancy> table = new TableView<>(sortedRows);
     private final TextArea log = new TextArea();
-    private final Button refresh = new Button("Refresh");
-    private final Button openConfig = new Button("Открыть конфиг");
-    private final Button openData = new Button("Открыть папку data");
+    private final Button refresh = new Button("Обновить список");
+    private final MenuItem openConfig = new MenuItem("Открыть конфиг");
+    private final MenuItem openData = new MenuItem("Открыть папку data");
+    private final MenuButton menu = new MenuButton("☰", null, openConfig, openData);
     private final Button markViewed = new Button("Отметить просмотренными");
     private final CheckBox onlyNew = new CheckBox("Только новые");
+    private final CheckBox runOnStart = new CheckBox("Обновлять при старте");
     private final CheckMenuButton categoryBox = new CheckMenuButton("Нет категорий");
     private final CheckMenuButton sourceBox = new CheckMenuButton("Нет источников");
     private final CheckMenuButton channelBox = new CheckMenuButton("Нет каналов");
@@ -86,6 +93,7 @@ public final class MainView implements AutoCloseable {
     private final Label interval = new Label("Интервал: —");
     private final Label lastUpdate = new Label("Последнее обновление: —");
     private final Label nextUpdate = new Label("Следующее обновление: —");
+    private final AtomicLong snapshotSequence = new AtomicLong();
     private final ExecutorService desktopExecutor = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "job-watcher-desktop");
         thread.setDaemon(true);
@@ -101,6 +109,9 @@ public final class MainView implements AutoCloseable {
     private volatile boolean closed;
     private boolean initialized;
     private boolean applyingSnapshot;
+    private boolean runOnStartFromState;
+    private boolean runOnStartPending;
+    private long runOnStartRequestAfter;
     private boolean windowCentered;
     private boolean intervalEnterPressed;
     private String intervalEditorBaseline = "";
@@ -112,6 +123,7 @@ public final class MainView implements AutoCloseable {
         configureTable();
         configureActions();
         root = createContent();
+        updatePathActions();
         updateButtons();
     }
 
@@ -139,9 +151,10 @@ public final class MainView implements AutoCloseable {
 
     public void update(PollScheduler.State state) {
         if (closed) return;
+        long sequence = snapshotSequence.incrementAndGet();
         List<StoredVacancy> vacancies = List.copyOf(state.vacancies());
         onFx(() -> {
-            if (!closed) applyState(state, vacancies);
+            if (!closed) applyState(state, vacancies, sequence);
         });
     }
 
@@ -159,12 +172,17 @@ public final class MainView implements AutoCloseable {
     }
 
     private Parent createContent() {
-        FlowPane actions = flow(refresh, openConfig, openData, markViewed,
+        FlowPane actions = flow(refresh, markViewed,
                 labeled("Автообновление:", intervalBox), labeled("Уведомления:", channelBox));
+        HBox actionBar = new HBox(8, actions, menu);
+        actionBar.setAlignment(Pos.TOP_RIGHT);
+        HBox.setHgrow(actions, Priority.ALWAYS);
         HBox categories = labeled("Категории:", categoryBox);
         // Подсказка остаётся доступной над группой, когда меню отключено.
         Tooltip.install(categories, categoryTooltip);
-        FlowPane filters = flow(labeled("Источники:", sourceBox), categories, onlyNew);
+        HBox flags = new HBox(8, onlyNew, runOnStart);
+        flags.setAlignment(Pos.CENTER_LEFT);
+        FlowPane filters = flow(labeled("Источники:", sourceBox), categories, flags);
         FlowPane information = flow(counts, interval, lastUpdate, nextUpdate);
 
         log.setEditable(false);
@@ -176,7 +194,7 @@ public final class MainView implements AutoCloseable {
         split.setOrientation(Orientation.VERTICAL);
         split.setDividerPositions(0.78);
 
-        BorderPane content = new BorderPane(split, new VBox(6, actions, filters, information), null, status, null);
+        BorderPane content = new BorderPane(split, new VBox(6, actionBar, filters, information), null, status, null);
         content.setPadding(new Insets(8));
         BorderPane.setMargin(split, new Insets(8, 0, 8, 0));
         return content;
@@ -199,6 +217,8 @@ public final class MainView implements AutoCloseable {
     private void configureActions() {
         refresh.setTooltip(new Tooltip("Перечитать конфиг и выполнить внеочередной опрос выбранных источников и категорий"));
         refresh.setOnAction(event -> runSchedulerAction("Не удалось обновить вакансии", PollScheduler::refreshNow));
+        menu.setAccessibleText("Меню файлов");
+        menu.setOnShowing(event -> updatePathActions());
         openConfig.setOnAction(event -> openPath("notepad.exe", configPath, "Не удалось открыть конфиг"));
         openData.setOnAction(event -> openPath("explorer.exe", dataDir, "Не удалось открыть папку data"));
         markViewed.setOnAction(event -> runSchedulerAction("Не удалось отметить вакансии",
@@ -210,6 +230,7 @@ public final class MainView implements AutoCloseable {
         sourceBox.addChangeListener(this::applyPollSelection);
         channelBox.addChangeListener(this::applyChannelSelection);
         onlyNew.selectedProperty().addListener((property, previous, selected) -> applyFilters());
+        runOnStart.setOnAction(event -> applyRunOnStart());
 
         intervalBox.setEditable(true);
         intervalBox.setTooltip(new Tooltip("Выберите интервал или введите, например, 30m, 1h30m, 1d или 45mi и нажмите Enter."));
@@ -309,13 +330,22 @@ public final class MainView implements AutoCloseable {
         };
     }
 
-    private void applyState(PollScheduler.State state, List<StoredVacancy> vacancies) {
+    private void applyState(PollScheduler.State state, List<StoredVacancy> vacancies, long sequence) {
         applyingSnapshot = true;
         try {
             boolean dataDirChanged = !Objects.equals(dataDir, state.dataDir());
             Selection selected = dataDirChanged ? new Selection(Set.of(), null) : captureSelection();
             dataDir = state.dataDir();
             running = state.running();
+            if (dataDirChanged) updatePathActions();
+            runOnStartFromState = state.runOnStart();
+            String schedulerStatus = Objects.requireNonNullElse(state.status(), "—");
+            // Снимки опроса могут прийти раньше ответа на запись.
+            if (!runOnStartPending || (sequence > runOnStartRequestAfter
+                    && schedulerStatus.startsWith(RUN_ON_START_STATUS_PREFIX))) {
+                runOnStartPending = false;
+                runOnStart.setSelected(runOnStartFromState);
+            }
 
             Set<String> previousCategories = categoryBox.getSelectedIds();
             Set<String> previousSources = sourceBox.getSelectedIds();
@@ -343,7 +373,6 @@ public final class MainView implements AutoCloseable {
             if (rowsChanged || labelsChanged || filterChanged || dataDirChanged) restoreSelection(selected);
 
             applyUiSettings(state.uiSettings(), state.interval());
-            String schedulerStatus = Objects.requireNonNullElse(state.status(), "—");
             status.setText("Статус: " + schedulerStatus + (state.categoryLabels().isEmpty()
                     && !schedulerStatus.contains(NO_CATEGORIES) ? " | " + NO_CATEGORIES + " для опроса" : ""));
             lastUpdate.setText("Последнее обновление: " + formatDate(state.lastUpdate()));
@@ -397,6 +426,23 @@ public final class MainView implements AutoCloseable {
         if (applyingSnapshot || !initialized || closed || scheduler == null) return;
         intervalEditorBaseline = text;
         runSchedulerAction("Не удалось изменить интервал опроса", current -> current.setIntervalText(text));
+    }
+
+    private void applyRunOnStart() {
+        if (applyingSnapshot || !initialized || closed || scheduler == null || runOnStartPending) return;
+        boolean selected = runOnStart.isSelected();
+        if (selected == runOnStartFromState) return;
+        runOnStartRequestAfter = snapshotSequence.get();
+        runOnStartPending = true;
+        try {
+            scheduler.setRunOnStart(selected);
+        } catch (RuntimeException exception) {
+            runOnStartPending = false;
+            runOnStart.setSelected(runOnStartFromState);
+            logError("Не удалось изменить обновление при старте", exception);
+        } finally {
+            updateButtons();
+        }
     }
 
     private void applyPollSelection() {
@@ -517,11 +563,16 @@ public final class MainView implements AutoCloseable {
         counts.setText("Всего: " + rows.size() + " | Новые: " + newCount + " | Показано: " + sortedRows.size());
     }
 
+    private void updatePathActions() {
+        openConfig.setDisable(!Files.isRegularFile(configPath));
+        openData.setDisable(dataDir == null || !Files.isDirectory(dataDir));
+    }
+
     private void updateButtons() {
         refresh.setDisable(scheduler == null || running);
         markViewed.setDisable(scheduler == null || dataDir == null || running
                 || table.getSelectionModel().getSelectedItems().stream().noneMatch(StoredVacancy::isNew));
-        openData.setDisable(dataDir == null);
+        runOnStart.setDisable(scheduler == null || !initialized || runOnStartPending);
         boolean categoriesEmpty = categoryBox.getItems().isEmpty();
         categoryBox.setDisable(scheduler == null || !initialized || categoriesEmpty);
         categoryTooltip.setText(categoriesEmpty ? NO_CATEGORIES + " — добавьте categories в config.local.yaml"

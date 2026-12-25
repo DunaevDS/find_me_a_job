@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -27,6 +28,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 public final class PollScheduler implements AutoCloseable {
+    private static final String RUN_ON_START_STATUS = "Обновление при старте: ";
     private final Path configPath;
     private final Consumer<State> update;
     private final Consumer<String> log;
@@ -191,6 +193,50 @@ public final class PollScheduler implements AutoCloseable {
         }
     }
 
+    /** Сохраняет настройку следующего запуска приложения. Конфиг JSON не изменяется. */
+    public void setRunOnStart(boolean enabled) {
+        submit(() -> applyRunOnStart(enabled));
+    }
+
+    private void applyRunOnStart(boolean enabled) {
+        if (closed) return;
+        if (!ConfigLoader.isYaml(configPath)) {
+            logAndEmit(RUN_ON_START_STATUS + "изменение доступно только для YAML-конфига; JSON не изменён");
+            return;
+        }
+
+        RunOnStartChange change;
+        try {
+            if (Files.notExists(configPath)) throw new IOException("Общий YAML-конфиг не найден");
+            ConfigLoader.load(configPath);
+            change = LocalIntervalWriter.writeRunOnStart(configPath, enabled, () -> {
+                AppConfig loaded = ConfigLoader.load(configPath);
+                if (loaded.runOnStart() != enabled) throw new IOException("Не применилось значение runOnStart");
+                var stored = config == null || !loaded.dataDir().equals(config.dataDir())
+                        ? PollEngine.store(loaded).load() : vacancies;
+                return new RunOnStartChange(prepareConfig(loaded), stored);
+            });
+        } catch (LocalIntervalWriter.RollbackException ex) {
+            logAndEmit(RUN_ON_START_STATUS + "текущая настройка не изменена; не удалось восстановить config.local.yaml");
+            return;
+        } catch (IOException | RuntimeException ex) {
+            logAndEmit(RUN_ON_START_STATUS + "не удалось сохранить или перечитать личный конфиг; текущая настройка не изменена");
+            return;
+        }
+
+        synchronized (this) {
+            if (closed) return;
+            Duration previous = config == null ? null : effectiveInterval();
+            applyConfig(change.config());
+            vacancies = change.vacancies();
+            if (timer == null || !effectiveInterval().equals(previous)) scheduleIfIdle();
+        }
+        change.config().warnings().forEach(log);
+        logAndEmit(RUN_ON_START_STATUS + (enabled ? "включено" : "выключено") + " — сохранено в config.local.yaml");
+    }
+
+    private record RunOnStartChange(PendingConfig config, List<StoredVacancy> vacancies) { }
+
     private void logAndEmit(String message) {
         log.accept(message);
         emit(message);
@@ -303,18 +349,31 @@ public final class PollScheduler implements AutoCloseable {
     }
 
     private void installConfig(AppConfig loaded) {
+        var pending = prepareConfig(loaded);
+        synchronized (this) {
+            applyConfig(pending);
+        }
+        pending.warnings().forEach(log);
+    }
+
+    private PendingConfig prepareConfig(AppConfig loaded) {
         var categoryLabels = loaded.categoryLabels();
         var sourceLabels = engine.sourceLabels(loaded);
         var delivery = loaded.notifications().delivery();
-        synchronized (this) {
-            categories = categories.reload(categoryLabels);
-            sources = sources.reload(sourceLabels);
-            channels = channels.reload(delivery.channelLabels());
-            config = loaded;
-        }
-        loaded.loadWarnings().forEach(log);
-        delivery.warnings().forEach(log);
+        var warnings = new ArrayList<>(loaded.loadWarnings());
+        warnings.addAll(delivery.warnings());
+        return new PendingConfig(loaded, categoryLabels, sourceLabels, delivery.channelLabels(), warnings);
     }
+
+    private void applyConfig(PendingConfig pending) {
+        categories = categories.reload(pending.categories());
+        sources = sources.reload(pending.sources());
+        channels = channels.reload(pending.channels());
+        config = pending.config();
+    }
+
+    private record PendingConfig(AppConfig config, Map<String, String> categories, Map<String, String> sources,
+                                 Map<String, String> channels, List<String> warnings) { }
 
     private synchronized boolean reserveRun() {
         if (closed || running) return false;
@@ -362,7 +421,7 @@ public final class PollScheduler implements AutoCloseable {
             if (closed || config == null) return;
             state = new State(effectiveInterval(), lastUpdate, nextUpdate, config.dataDir(), vacancies, status,
                     running, categories.labels(), categories.active(), sources.labels(), sources.active(), intervalOverride,
-                    config.ui(), channels.labels(), channels.active());
+                    config.ui(), channels.labels(), channels.active(), config.runOnStart());
         }
         update.accept(state);
     }
@@ -392,7 +451,7 @@ public final class PollScheduler implements AutoCloseable {
                         Map<String, String> categoryLabels, Set<String> activeCategoryIds,
                         Map<String, String> sourceLabels, Set<String> activeSourceIds, Duration intervalOverride,
                         AppConfig.UiSettings uiSettings, Map<String, String> channelLabels,
-                        Set<String> activeChannelIds) { }
+                        Set<String> activeChannelIds, boolean runOnStart) { }
 
     private record Selection(Map<String, String> labels, Set<String> active) {
         Selection select(Set<String> requested) {

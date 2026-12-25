@@ -38,6 +38,7 @@ class ConfigLoaderTest {
         String absolute = config.toAbsolutePath().normalize().toString();
         assertTrue(message.contains(absolute), "сообщение должно содержать путь к созданному файлу");
         assertTrue(message.length() > absolute.length() + 10, "сообщение должно содержать подсказку");
+        assertTrue(message.contains("«Обновить список»"));
 
         AppConfig loaded = ConfigLoader.load(config);
         assertEquals(Duration.ofHours(12), loaded.interval());
@@ -768,6 +769,50 @@ class ConfigLoaderTest {
         assertFalse(loaded.toString().contains(env.get("TOKEN")));
         assertFalse(loaded.toString().contains(env.get("PASSWORD")));
         assertFalse(loaded.toString().contains("private-user"));
+    }
+
+    @Test
+    void loadParsesTelegramChatIdsFromCommaSeparatedScalarAfterEnvironmentExpansion() throws IOException {
+        Path config = tempDir.resolve("telegram-scalar.json");
+        Files.writeString(config, """
+                {"notifications":{"delivery":{"telegram":{
+                  "enabled":true,"botToken":"123:private-token",
+                  "chatIds":" , ${env:CHAT_IDS},, ${MISSING}, @extra_channel , "
+                }}}}
+                """, StandardCharsets.UTF_8);
+
+        var delivery = ConfigLoader.load(config, Map.of("CHAT_IDS", " -10042, @private_channel ")::get)
+                .notifications().delivery();
+
+        assertEquals(List.of("-10042", "@private_channel", "@extra_channel"), delivery.telegram().chatIds());
+        assertEquals(Map.of("telegram", "Telegram"), delivery.channelLabels());
+        assertTrue(delivery.warnings().isEmpty());
+        assertFalse(delivery.toString().contains("@private_channel"));
+    }
+
+    @Test
+    void unavailableTelegramChatIdsWarnWithoutExposingValuesOrDisablingToast() throws IOException {
+        Path config = tempDir.resolve("telegram-invalid-ids.json");
+        for (String field : List.of("", ",\"chatIds\":null", ",\"chatIds\":[]", ",\"chatIds\":\"\"",
+                ",\"chatIds\":\" , ${MISSING_CHAT_IDS}, ,\"", ",\"chatIds\":[\" \",\"${MISSING_CHAT_IDS}\"]",
+                ",\"chatIds\":123", ",\"chatIds\":true", ",\"chatIds\":{\"id\":\"@private_channel\"}",
+                ",\"chatIds\":[\"@private_channel\",123]", ",\"chatIds\":[\"@private_channel\",null]",
+                ",\"chatIds\":[\"@private_channel\",[\"42\"]]")) {
+            Files.writeString(config, """
+                    {"notifications":{"delivery":{"telegram":{
+                      "enabled":true,"botToken":"123:private-token"%s
+                    }}}}
+                    """.formatted(field), StandardCharsets.UTF_8);
+
+            AppConfig loaded = ConfigLoader.load(config, name -> null);
+            var delivery = loaded.notifications().delivery();
+            assertTrue(loaded.windowsToast(), field);
+            assertTrue(delivery.telegram().enabled(), field);
+            assertFalse(delivery.telegram().available(), field);
+            assertTrue(delivery.channelLabels().isEmpty(), field);
+            assertEquals(List.of("Канал telegram недоступен: проверьте notifications.delivery.telegram.chatIds"),
+                    delivery.warnings(), field);
+        }
     }
 
     @Test
