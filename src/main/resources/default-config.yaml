@@ -6,10 +6,11 @@ interval: 12h  # Например: 30m, 2h, 1d
 runOnStart: true
 # Категории и levelWords задаются в config.local.yaml.
 # Городские параметры сайтов добавляются в config.local.yaml по ключу type.
+# maxParallel (1–16) переопределяет polling.maxPerHost; общий лимит по-прежнему действует.
 sites:
   - {type: hh, enabled: true, url: "https://hh.ru/", maxPages: 2}
   - {type: habr, enabled: true, url: "https://career.habr.com", maxPages: 2}
-  - {type: trudvsem, enabled: true, url: "https://trudvsem.ru/", maxPages: 1, timeoutSeconds: 90}
+  - {type: trudvsem, enabled: true, url: "https://trudvsem.ru/", maxPages: 1, timeoutSeconds: 90, maxParallel: 5}
   - {type: zarplata, enabled: true, url: "https://www.zarplata.ru/", maxPages: 2}
   - {type: superjob, enabled: true, url: "https://www.superjob.ru/", maxPages: 2}
   - {type: gorodrabot, enabled: true, url: "https://gorodrabot.ru/", maxPages: 2}
@@ -30,7 +31,8 @@ http:
   maxResponseBytes: 20971520
   hhApiPauseSeconds: 600
 polling:
-  concurrency: 4
+  concurrency: 8  # Общий лимит параллельных задач (1–64)
+  maxPerHost: 2  # Лимит задач к одному хосту (1–16)
 ui:
   intervalOptionsMinutes: [15, 30, 60, 120, 180, 360, 720, 1440]
   logMaxLines: 200

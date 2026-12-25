@@ -44,7 +44,7 @@
     "maxResponseBytes": 20971520,
     "hhApiPauseSeconds": 600
   },
-  "polling": { "concurrency": 4 },
+  "polling": { "concurrency": 8, "maxPerHost": 2 },
   "ui": {
     "intervalOptionsMinutes": [15, 30, 60, 120, 180, 360, 720, 1440],
     "logMaxLines": 200,

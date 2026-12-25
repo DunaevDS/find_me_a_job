@@ -36,7 +36,7 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
                      List<Site> sites, Filters filters, boolean windowsToast, String userAgent, Path dataDir,
                      List<Category> categories) {
         this(interval, runOnStart, queries, levelWords, sites, filters, windowsToast, userAgent, dataDir,
-                categories, HttpSettings.defaults(), new PollingSettings(4), UiSettings.defaults(),
+                categories, HttpSettings.defaults(), PollingSettings.defaults(), UiSettings.defaults(),
                 new NotificationSettings(windowsToast, 8, 3, 200));
     }
 
@@ -75,7 +75,27 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         }
     }
 
-    public record PollingSettings(int concurrency) { }
+    public record PollingSettings(int concurrency, int maxPerHost) {
+        private static final int DEFAULT_CONCURRENCY = 8;
+        private static final int DEFAULT_MAX_PER_HOST = 2;
+
+        public PollingSettings {
+            if (concurrency < 1 || concurrency > 64) {
+                throw new IllegalArgumentException("polling.concurrency: ожидается 1..64");
+            }
+            if (maxPerHost < 1 || maxPerHost > 16) {
+                throw new IllegalArgumentException("polling.maxPerHost: ожидается 1..16");
+            }
+        }
+
+        public PollingSettings(int concurrency) {
+            this(concurrency, DEFAULT_MAX_PER_HOST);
+        }
+
+        public static PollingSettings defaults() {
+            return new PollingSettings(DEFAULT_CONCURRENCY);
+        }
+    }
 
     public record UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight) {
         public UiSettings { intervalOptionsMinutes = List.copyOf(intervalOptionsMinutes); }
@@ -224,7 +244,20 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
 
     public record Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
                        String region, String city, String location, Integer timeoutSeconds, Path templatesDir,
-                       boolean maxPagesConfigured) {
+                        boolean maxPagesConfigured, Integer maxParallel) {
+        public Site {
+            if (maxParallel != null && (maxParallel < 1 || maxParallel > 16)) {
+                throw new IllegalArgumentException("sites[].maxParallel: ожидается 1..16");
+            }
+        }
+
+        public Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
+                    String region, String city, String location, Integer timeoutSeconds, Path templatesDir,
+                    boolean maxPagesConfigured) {
+            this(type, enabled, url, area, areaId, maxPages, region, city, location, timeoutSeconds, templatesDir,
+                    maxPagesConfigured, null);
+        }
+
         public Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
                     String region, String city, Integer timeoutSeconds, Path templatesDir, boolean maxPagesConfigured) {
             this(type, enabled, url, area, areaId, maxPages, region, city, null, timeoutSeconds, templatesDir,

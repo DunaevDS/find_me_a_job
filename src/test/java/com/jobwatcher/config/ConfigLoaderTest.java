@@ -578,7 +578,7 @@ class ConfigLoaderTest {
                     "maxResponseBytes": 1048576,
                     "hhApiPauseSeconds": 10
                   },
-                  "polling": {"concurrency": 8},
+                  "polling": {"concurrency": 6, "maxPerHost": 3},
                   "ui": {
                     "intervalOptionsMinutes": [60, 15, 60, 30],
                     "logMaxLines": 500,
@@ -597,7 +597,7 @@ class ConfigLoaderTest {
         AppConfig loaded = ConfigLoader.load(config);
 
         assertEquals(new AppConfig.HttpSettings(30, "CustomAgent/2.0", 3, 1500, 1048576, 10), loaded.http());
-        assertEquals(8, loaded.polling().concurrency());
+        assertEquals(new AppConfig.PollingSettings(6, 3), loaded.polling());
         assertEquals(List.of(60, 15, 30), loaded.ui().intervalOptionsMinutes());
         assertEquals(500, loaded.ui().logMaxLines());
         assertEquals(1400, loaded.ui().windowWidth());
@@ -619,7 +619,7 @@ class ConfigLoaderTest {
         assertEquals(500, loaded.http().retryDelayMs());
         assertEquals(20 * 1024 * 1024, loaded.http().maxResponseBytes());
         assertEquals(600, loaded.http().hhApiPauseSeconds());
-        assertEquals(4, loaded.polling().concurrency());
+        assertEquals(new AppConfig.PollingSettings(8, 2), loaded.polling());
         assertEquals(AppConfig.UiSettings.defaults(), loaded.ui());
         assertEquals(200, loaded.ui().logMaxLines());
         assertEquals(1200, loaded.ui().windowWidth());
@@ -638,7 +638,7 @@ class ConfigLoaderTest {
         AppConfig loaded = ConfigLoader.load(config);
 
         assertEquals(AppConfig.HttpSettings.defaults(), loaded.http());
-        assertEquals(4, loaded.polling().concurrency());
+        assertEquals(new AppConfig.PollingSettings(8, 2), loaded.polling());
         assertEquals(AppConfig.UiSettings.defaults(), loaded.ui());
         assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), loaded.notifications());
     }
@@ -648,7 +648,7 @@ class ConfigLoaderTest {
         AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
 
         assertEquals(AppConfig.HttpSettings.defaults(), defaults.http());
-        assertEquals(4, defaults.polling().concurrency());
+        assertEquals(new AppConfig.PollingSettings(8, 2), defaults.polling());
         assertEquals(AppConfig.UiSettings.defaults(), defaults.ui());
         assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), defaults.notifications());
         assertTrue(defaults.windowsToast());
@@ -661,6 +661,78 @@ class ConfigLoaderTest {
         assertEquals("SSL", delivery.email().security());
         assertTrue(delivery.channelLabels().isEmpty());
         assertTrue(delivery.warnings().isEmpty());
+    }
+
+    @Test
+    void loadMergesPollingSettingsAndDefaultsMissingFieldsIndependently() throws IOException {
+        Path config = tempDir.resolve("config.yaml");
+        Files.writeString(config, "polling:\n  maxPerHost: 4\n", StandardCharsets.UTF_8);
+        assertEquals(new AppConfig.PollingSettings(8, 4), ConfigLoader.load(config).polling());
+
+        Files.writeString(tempDir.resolve("config.local.yaml"), "polling:\n  concurrency: 6\n", StandardCharsets.UTF_8);
+        assertEquals(new AppConfig.PollingSettings(6, 4), ConfigLoader.load(config).polling());
+    }
+
+    @Test
+    void loadMergesSiteMaxParallelAndAllowsExplicitNullToResetIt() throws IOException {
+        Path config = tempDir.resolve("config.yaml");
+        Path local = tempDir.resolve("config.local.yaml");
+        Files.writeString(config, """
+                sites:
+                  - {type: hh, url: 'https://hh.ru/', maxParallel: 1}
+                  - {type: habr, url: 'https://career.habr.com/', maxParallel: 16}
+                  - {type: hirehi, url: 'https://hirehi.ru/', maxParallel: 5}
+                  - {type: dreamjob, url: 'https://dreamjob.ru/'}
+                """, StandardCharsets.UTF_8);
+
+        var base = ConfigLoader.load(config);
+        assertEquals(1, base.sites().get(0).maxParallel());
+        assertEquals(16, base.sites().get(1).maxParallel());
+        assertEquals(5, base.sites().get(2).maxParallel());
+        assertNull(base.sites().get(3).maxParallel());
+
+        Files.writeString(local, """
+                sites:
+                  - {type: HH, maxPages: 3}
+                  - {type: habr, maxParallel: 5}
+                  - {type: hirehi, maxParallel: null}
+                """, StandardCharsets.UTF_8);
+        var merged = ConfigLoader.load(config);
+        assertEquals(1, merged.sites().get(0).maxParallel());
+        assertEquals(3, merged.sites().get(0).maxPages());
+        assertEquals(5, merged.sites().get(1).maxParallel());
+        assertEquals("https://career.habr.com/", merged.sites().get(1).url());
+        assertNull(merged.sites().get(2).maxParallel());
+        assertNull(merged.sites().get(3).maxParallel());
+        assertEquals(new AppConfig.PollingSettings(8, 2), merged.polling());
+    }
+
+    @Test
+    void loadRejectsInvalidSiteMaxParallelEvenWhenDisabled() throws IOException {
+        Path config = tempDir.resolve("config.yaml");
+        for (String invalid : List.of("-1", "0", "17", "1.5", "true", "invalid")) {
+            Files.writeString(config, "sites: [{type: hh, enabled: false, maxParallel: " + invalid + "}]",
+                    StandardCharsets.UTF_8);
+            assertThrows(IOException.class, () -> ConfigLoader.load(config), invalid);
+        }
+    }
+
+    @Test
+    void siteKeepsLegacyConstructorAndValidatesDirectMaxParallel() {
+        assertNull(new AppConfig.Site("hh", true, "https://hh.ru/", null, null, 2,
+                null, null, null, null, null, true).maxParallel());
+        assertThrows(IllegalArgumentException.class, () -> new AppConfig.Site("hh", true, "https://hh.ru/",
+                null, null, 2, null, null, null, null, null, true, 17));
+    }
+
+    @Test
+    void pollingSettingsKeepSingleArgumentConstructorAndValidateDirectConstruction() {
+        assertEquals(new AppConfig.PollingSettings(1, 2), new AppConfig.PollingSettings(1));
+        assertEquals(new AppConfig.PollingSettings(8, 2), AppConfig.PollingSettings.defaults());
+        assertThrows(IllegalArgumentException.class, () -> new AppConfig.PollingSettings(0));
+        assertThrows(IllegalArgumentException.class, () -> new AppConfig.PollingSettings(65));
+        assertThrows(IllegalArgumentException.class, () -> new AppConfig.PollingSettings(8, 0));
+        assertThrows(IllegalArgumentException.class, () -> new AppConfig.PollingSettings(8, 17));
     }
 
     @Test
@@ -798,7 +870,7 @@ class ConfigLoaderTest {
                     "maxResponseBytes": 1,
                     "hhApiPauseSeconds": 1
                   },
-                  "polling": {"concurrency": 1},
+                  "polling": {"concurrency": 1, "maxPerHost": 1},
                   "ui": {
                     "intervalOptionsMinutes": [1],
                     "logMaxLines": 1,
@@ -820,7 +892,7 @@ class ConfigLoaderTest {
         assertEquals(0, min.http().retryDelayMs());
         assertEquals(1, min.http().maxResponseBytes());
         assertEquals(1, min.http().hhApiPauseSeconds());
-        assertEquals(1, min.polling().concurrency());
+        assertEquals(new AppConfig.PollingSettings(1, 1), min.polling());
         assertEquals(List.of(1), min.ui().intervalOptionsMinutes());
         assertEquals(1, min.ui().logMaxLines());
         assertEquals(400, min.ui().windowWidth());
@@ -838,7 +910,7 @@ class ConfigLoaderTest {
                     "maxResponseBytes": 134217728,
                     "hhApiPauseSeconds": 86400
                   },
-                  "polling": {"concurrency": 64},
+                  "polling": {"concurrency": 64, "maxPerHost": 16},
                   "ui": {
                     "intervalOptionsMinutes": [1440],
                     "logMaxLines": 10000,
@@ -856,7 +928,7 @@ class ConfigLoaderTest {
 
         AppConfig max = ConfigLoader.load(config);
         assertEquals(new AppConfig.HttpSettings(300, "Agent/1.0", 10, 60000, 134217728, 86400), max.http());
-        assertEquals(64, max.polling().concurrency());
+        assertEquals(new AppConfig.PollingSettings(64, 16), max.polling());
         assertEquals(List.of(1440), max.ui().intervalOptionsMinutes());
         assertEquals(10000, max.ui().logMaxLines());
         assertEquals(4000, max.ui().windowWidth());
@@ -882,6 +954,9 @@ class ConfigLoaderTest {
                 "{\"queries\":[],\"http\":{\"browserUserAgent\":\"Bad\\nAgent\"}}",
                 "{\"queries\":[],\"polling\":{\"concurrency\":0}}",
                 "{\"queries\":[],\"polling\":{\"concurrency\":65}}",
+                "{\"polling\":{\"maxPerHost\":0}}",
+                "{\"polling\":{\"maxPerHost\":17}}",
+                "{\"polling\":{\"maxPerHost\":1.5}}",
                 "{\"queries\":[],\"ui\":{\"intervalOptionsMinutes\":[0]}}",
                 "{\"queries\":[],\"ui\":{\"intervalOptionsMinutes\":[-5]}}",
                 "{\"queries\":[],\"ui\":{\"intervalOptionsMinutes\":[null]}}",

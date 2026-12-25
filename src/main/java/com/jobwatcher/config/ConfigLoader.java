@@ -331,7 +331,7 @@ public final class ConfigLoader {
             return new AppConfig.Site(type, on(site.enabled()), url, site.area(), site.areaId(), pages,
                     site.region() == null ? null : site.region().strip(), site.city() == null ? null : site.city().strip(),
                     site.location() == null ? null : site.location().strip(), timeout,
-                    path.getParent().resolve("sources"), site.maxPages() != null);
+                     path.getParent().resolve("sources"), site.maxPages() != null, site.maxParallel());
         }).toList();
         RawFilters rawFilters = raw.filters();
         var filters = rawFilters == null ? new AppConfig.Filters(List.of(), List.of(), List.of()) : new AppConfig.Filters(
@@ -350,8 +350,7 @@ public final class ConfigLoader {
         return new AppConfig(parseInterval(raw.interval(), raw.intervalMinutes()), on(raw.runOnStart()), queries,
                 legacyJson && raw.levelWords() == null ? LegacyLevelWords.VALUE : list(raw.levelWords()), sites, filters,
                 notices.windowsToast(), blankDefault(raw.userAgent(), USER_AGENT), dataDir, categories,
-                httpSettings(raw.http()), new AppConfig.PollingSettings(bounded("polling.concurrency",
-                 raw.polling() == null ? null : raw.polling().concurrency(), 4, 1, 64)), uiSettings(raw.ui()), notices, warnings);
+                 httpSettings(raw.http()), pollingSettings(raw.polling()), uiSettings(raw.ui()), notices, warnings);
     }
 
     private static final class LegacyLevelWords {
@@ -379,6 +378,13 @@ public final class ConfigLoader {
                 bounded("http.retryDelayMs", raw.retryDelayMs(), defaults.retryDelayMs(), 0, 60_000),
                 bounded("http.maxResponseBytes", raw.maxResponseBytes(), defaults.maxResponseBytes(), 1, 128 * 1024 * 1024),
                 bounded("http.hhApiPauseSeconds", raw.hhApiPauseSeconds(), defaults.hhApiPauseSeconds(), 1, 86_400));
+    }
+
+    private static AppConfig.PollingSettings pollingSettings(RawPolling raw) {
+        var defaults = AppConfig.PollingSettings.defaults();
+        if (raw == null) return defaults;
+        return new AppConfig.PollingSettings(raw.concurrency() == null ? defaults.concurrency() : raw.concurrency(),
+                raw.maxPerHost() == null ? defaults.maxPerHost() : raw.maxPerHost());
     }
 
     private static AppConfig.UiSettings uiSettings(RawUi raw) {
@@ -514,11 +520,11 @@ public final class ConfigLoader {
     private record RawCategory(String id, String label, List<AppConfig.Query> queries,
                                List<String> includeKeywords, List<String> excludeKeywords) { }
     private record RawSite(String type, Boolean enabled, String url, String area, Integer areaId, Integer maxPages,
-                            String region, String city, String location, Integer timeoutSeconds) { }
+                             String region, String city, String location, Integer timeoutSeconds, Integer maxParallel) { }
     private record RawFilters(List<String> includeKeywords, List<String> excludeKeywords, List<String> excludeCompanies) { }
     private record RawHttp(Integer defaultTimeoutSeconds, String browserUserAgent, Integer retries, Integer retryDelayMs,
                            Integer maxResponseBytes, Integer hhApiPauseSeconds) { }
-    private record RawPolling(Integer concurrency) { }
+    private record RawPolling(Integer concurrency, Integer maxPerHost) { }
     private record RawUi(List<Integer> intervalOptionsMinutes, Integer logMaxLines, Integer windowWidth, Integer windowHeight) { }
     private record RawNotifications(Boolean windowsToast, Integer toastTimeoutSeconds, Integer maxToastTitles,
                                     Integer toastMaxLength, RawDelivery delivery) { }

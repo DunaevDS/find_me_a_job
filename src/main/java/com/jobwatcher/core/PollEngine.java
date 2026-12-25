@@ -26,13 +26,17 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 public final class PollEngine implements AutoCloseable {
@@ -108,7 +112,11 @@ public final class PollEngine implements AutoCloseable {
     private Result pollCycle(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds,
                              Collection<String> activeChannelIds)
             throws IOException, InterruptedException {
-        Map<String, VacancySource> adapters = sources(config.http());
+        Map<String, VacancySource> adapters;
+        synchronized (this) {
+            if (Thread.interrupted() || closed) throw new InterruptedException();
+            adapters = sources(config.http());
+        }
         if (activeChannelIds == null) {
             config.loadWarnings().forEach(log);
             config.notifications().delivery().warnings().forEach(log);
@@ -132,49 +140,40 @@ public final class PollEngine implements AutoCloseable {
         }
         var categoryTotals = new LinkedHashMap<String, Integer>();
         var tasks = new ArrayList<PollTask>();
+        var hostLimits = new HashMap<String, Integer>();
+        for (var site : knownSites) {
+            int limit = site.maxParallel() == null ? config.polling().maxPerHost() : site.maxParallel();
+            hostLimits.merge(hostKey(site), limit, Math::max);
+        }
+        var hostPermits = new HashMap<String, Semaphore>();
+        hostLimits.forEach((host, limit) -> hostPermits.put(host, new Semaphore(limit)));
         for (var category : categories) {
             categoryTotals.put(category.id(), 0);
             var queries = QueryExpander.expand(category.queries(), config.levelWords());
             for (var site : knownSites) {
                 sourceTotals.putIfAbsent(site.type(), 0);
+                var permits = hostPermits.get(hostKey(site));
                 for (String query : queries) {
-                    tasks.add(new PollTask(category, site, query));
+                    tasks.add(new PollTask(category, site, query, permits));
                 }
             }
         }
-        var permits = new Semaphore(config.polling().concurrency());
-        var executor = Executors.newVirtualThreadPerTaskExecutor();
-        try {
-            var futures = new ArrayList<Future<TaskResult>>(tasks.size());
-            for (var task : tasks) {
-                if (Thread.interrupted()) throw new InterruptedException();
-                futures.add(executor.submit(() -> executeTask(task, adapters, config, permits)));
-            }
-            for (int i = 0; i < futures.size(); i++) {
-                var task = tasks.get(i);
-                TaskResult result;
-                try { result = futures.get(i).get(); }
-                catch (ExecutionException ex) {
-                    if (ex.getCause() instanceof InterruptedException ie) throw ie;
-                    if (ex.getCause() instanceof Error error) throw error;
-                    throw new IOException("Сбой задачи опроса", ex.getCause());
+        var results = executeTasks(tasks, adapters, config);
+        for (int i = 0; i < tasks.size(); i++) {
+            var task = tasks.get(i);
+            var result = results[i];
+            if (!result.success()) { failed++; continue; }
+            succeeded++;
+            for (var vacancy : result.vacancies()) {
+                var first = found.putIfAbsent(vacancy.key(), vacancy);
+                if (first == null) {
+                    sourceTotals.merge(task.site().type(), 1, Integer::sum);
+                    categoryTotals.merge(task.category().id(), 1, Integer::sum);
                 }
-                if (!result.success()) { failed++; continue; }
-                succeeded++;
-                for (var vacancy : result.vacancies()) {
-                    var first = found.putIfAbsent(vacancy.key(), vacancy);
-                    if (first == null) {
-                        sourceTotals.merge(task.site().type(), 1, Integer::sum);
-                        categoryTotals.merge(task.category().id(), 1, Integer::sum);
-                    }
-                    if (first == null || first.category().equals(vacancy.category())) updates.add(vacancy);
-                }
+                if (first == null || first.category().equals(vacancy.category())) updates.add(vacancy);
             }
-        } finally {
-            // Не ждём бесконечно адаптер, который проигнорировал прерывание; рабочие потоки виртуальные.
-            executor.shutdownNow();
         }
-        if (Thread.interrupted()) throw new InterruptedException();
+        if (Thread.interrupted() || closed) throw new InterruptedException();
         if (succeeded == 0 && failed > 0) throw new IOException("Не удалось опросить ни одного источника");
         var vacancies = List.copyOf(found.values());
         var saved = store(config).merge(updates, Instant.now());
@@ -184,12 +183,80 @@ public final class PollEngine implements AutoCloseable {
         if (config.windowsToast() && !saved.newlyFound().isEmpty()) notifier.notifyNew(saved.newlyFound(), config.notifications());
         saved = dispatcher.deliver(config, store(config), saved, activeChannelIds);
         log.accept("Уникальных по категориям: " + categoryTotals);
-        return new Result(vacancies, saved, failed, java.util.Collections.unmodifiableMap(sourceTotals));
+        return new Result(vacancies, saved, failed, Collections.unmodifiableMap(sourceTotals));
     }
 
-    private TaskResult executeTask(PollTask task, Map<String, VacancySource> adapters, AppConfig config, Semaphore permits)
+    private TaskResult[] executeTasks(List<PollTask> tasks, Map<String, VacancySource> adapters, AppConfig config)
+            throws IOException, InterruptedException {
+        var globalPermits = new Semaphore(config.polling().concurrency());
+        var cancelled = new AtomicBoolean();
+        var results = new TaskResult[tasks.size()];
+        var futures = new ArrayList<Future<IndexedResult>>(tasks.size());
+        var executor = Executors.newVirtualThreadPerTaskExecutor();
+        var completions = new ExecutorCompletionService<IndexedResult>(executor);
+        try {
+            for (int i = 0; i < tasks.size(); i++) {
+                if (Thread.interrupted() || closed) throw new InterruptedException();
+                int index = i;
+                var task = tasks.get(i);
+                futures.add(completions.submit(() -> new IndexedResult(index,
+                        executeTask(task, adapters, config, globalPermits, cancelled))));
+            }
+            // Получаем завершения сразу, но объединяем результаты в порядке конфигурации.
+            for (int i = 0; i < futures.size(); i++) {
+                try {
+                    var completed = completions.take().get();
+                    results[completed.index()] = completed.result();
+                }
+                catch (ExecutionException ex) {
+                    if (ex.getCause() instanceof InterruptedException ie) throw ie;
+                    if (ex.getCause() instanceof Error error) throw error;
+                    throw new IOException("Сбой задачи опроса", ex.getCause());
+                }
+            }
+            return results;
+        } finally {
+            cancelled.set(true);
+            futures.forEach(future -> future.cancel(true));
+            // Не ждём бесконечно адаптер, который проигнорировал прерывание; рабочие потоки виртуальные.
+            executor.shutdownNow();
+        }
+    }
+
+    private static String hostKey(AppConfig.Site site) {
+        if (site.url() != null) {
+            try {
+                String host = URI.create(site.url()).getHost();
+                if (host != null) {
+                    host = host.toLowerCase(Locale.ROOT);
+                    return host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Для программно созданной конфигурации без валидного URL ограничиваем по типу источника.
+            }
+        }
+        return "source:" + site.type().toLowerCase(Locale.ROOT);
+    }
+
+    private TaskResult executeTask(PollTask task, Map<String, VacancySource> adapters, AppConfig config,
+                                   Semaphore globalPermits, AtomicBoolean cancelled) throws InterruptedException {
+        // Очередь одного хоста не занимает permits, доступные другим хостам.
+        task.hostPermits().acquire();
+        try {
+            globalPermits.acquire();
+            try {
+                if (Thread.interrupted() || cancelled.get() || closed) throw new InterruptedException();
+                return search(task, adapters, config);
+            } finally {
+                globalPermits.release();
+            }
+        } finally {
+            task.hostPermits().release();
+        }
+    }
+
+    private TaskResult search(PollTask task, Map<String, VacancySource> adapters, AppConfig config)
             throws InterruptedException {
-        permits.acquire();
         String prefix = "[" + task.category().id() + "][" + task.site().type() + "] ";
         try {
             log.accept(prefix + "Запрос: " + task.query());
@@ -201,12 +268,11 @@ public final class PollEngine implements AutoCloseable {
         } catch (IOException | RuntimeException ex) {
             log.accept(prefix + "Ошибка: " + ex);
             return new TaskResult(false, List.of());
-        } finally {
-            permits.release();
         }
     }
 
-    private record PollTask(AppConfig.Category category, AppConfig.Site site, String query) { }
+    private record PollTask(AppConfig.Category category, AppConfig.Site site, String query, Semaphore hostPermits) { }
+    private record IndexedResult(int index, TaskResult result) { }
     private record TaskResult(boolean success, List<Vacancy> vacancies) { }
 
     static VacancyStore store(AppConfig config) {
