@@ -29,12 +29,12 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -46,11 +46,10 @@ import java.util.regex.Pattern;
 
 public final class ConfigLoader {
     private static final Set<String> SUPPORTED_TYPES = Set.of("hh", "habr", "trudvsem", "zarplata", "superjob",
-            "gorodrabot", "hirehi", "dreamjob", "workaem", "vacario");
+            "gorodrabot", "hirehi", "dreamjob", "workaem", "vacario", "linkedin");
     private static final String DEFAULT_YAML = "/default-config.yaml";
     private static final String DEFAULT_JSON = "/default-config.json";
     private static final String LOCAL_YAML = "config.local.yaml";
-    private static final String LOCAL_EXAMPLE = "config.local.example.yaml";
     private static final Pattern INTERVAL = Pattern.compile("([0-9]+)([smhd])");
     private static final Pattern ENV_REFERENCE = Pattern.compile("\\$\\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)}");
     private static final String USER_AGENT = "JobWatcher/1.0 (job-watcher@users.noreply.github.com)";
@@ -94,7 +93,6 @@ public final class ConfigLoader {
         String syntaxError = "Некорректный конфиг: проверьте синтаксис " + (yaml ? "YAML" : "JSON") + " и корневой объект";
         if (Files.notExists(path)) {
             Files.createDirectories(path.getParent());
-            if (yaml) copyLocalExample(path.resolveSibling(LOCAL_EXAMPLE));
             try (var stream = resource(yaml ? DEFAULT_YAML : DEFAULT_JSON)) { Files.copy(stream, path); }
             throw new IOException("Создан пример конфига: " + path + ". Проверьте настройки и повторите запуск или нажмите «Refresh».");
         }
@@ -102,27 +100,27 @@ public final class ConfigLoader {
         try (var stream = Files.newInputStream(path)) {
             tree = readTree(stream, yaml, syntaxError, false);
         }
-        if (!yaml) return bind(tree, path, envResolver, List.of(), "");
+        if (!yaml) return bind(tree, path, envResolver, List.of(), "", true);
 
         Path local = path.resolveSibling(LOCAL_YAML);
-        if (path.equals(local)) return bind(tree, path, envResolver, List.of(), "");
+        if (path.equals(local)) return bind(tree, path, envResolver, List.of(), "", false);
         ObjectNode overlay;
         try (var stream = Files.newInputStream(local)) {
             overlay = readTree(stream, true, "Некорректный конфиг " + LOCAL_YAML + ": проверьте синтаксис YAML и корневой объект", true);
         } catch (NoSuchFileException ex) {
-            return bind(tree, path, envResolver, List.of("Файл " + LOCAL_YAML + " не найден; используются настройки общего конфига"), "");
+            return bind(tree, path, envResolver,
+                    List.of("Файл " + LOCAL_YAML + " не найден; используются настройки общего конфига"), "", false);
         } catch (IOException ex) {
             // Не передаём сообщение и cause: YAML может содержать секреты.
             throw new IOException("Не удалось загрузить " + LOCAL_YAML + ": проверьте доступ, синтаксис YAML и структуру полей");
         }
-        merge(tree, overlay);
-        return bind(tree, path, envResolver, List.of(), " (общий конфиг и " + LOCAL_YAML + ")");
+        return bind(tree, path, envResolver, List.of(), " (общий конфиг и " + LOCAL_YAML + ")", false, overlay);
     }
 
     public static AppConfig defaults(Path path) throws IOException {
         try (var stream = resource(DEFAULT_YAML)) {
             var tree = readTree(stream, true, "Некорректный встроенный конфиг YAML", false);
-            return bind(tree, absolute(path), System::getenv, List.of(), "");
+            return bind(tree, absolute(path), System::getenv, List.of(), "", false);
         }
     }
 
@@ -130,15 +128,6 @@ public final class ConfigLoader {
         var stream = ConfigLoader.class.getResourceAsStream(name);
         if (stream == null) throw new IOException("Отсутствует встроенный ресурс " + name);
         return stream;
-    }
-
-    private static void copyLocalExample(Path path) throws IOException {
-        if (Files.exists(path)) return;
-        try (var stream = resource("/" + LOCAL_EXAMPLE)) {
-            Files.copy(stream, path);
-        } catch (FileAlreadyExistsException ignored) {
-            // Другой процесс уже скопировал пример.
-        }
     }
 
     private static boolean isYaml(Path path) {
@@ -206,11 +195,41 @@ public final class ConfigLoader {
         });
     }
 
+    private static void mergeYaml(ObjectNode base, ObjectNode overlay, EnvExpansion env) {
+        if (base.get("sites") instanceof ArrayNode baseSites && overlay.get("sites") instanceof ArrayNode localSites) {
+            var sites = new LinkedHashMap<String, ObjectNode>();
+            mergeSites(sites, baseSites, env);
+            mergeSites(sites, localSites, env);
+            overlay.set("sites", MAPPER.createArrayNode().addAll(sites.values()));
+        }
+        merge(base, overlay);
+    }
+
+    private static void mergeSites(Map<String, ObjectNode> sites, ArrayNode entries, EnvExpansion env) {
+        for (JsonNode entry : entries) {
+            if (!(entry instanceof ObjectNode site)) throw new IllegalArgumentException("sites[]: ожидается объект");
+            String type = normalizeSiteType(env.expand(site.path("type")).textValue());
+            var previous = sites.putIfAbsent(type, site);
+            if (previous != null) merge(previous, site);
+        }
+    }
+
+    private static String normalizeSiteType(String type) {
+        if (type == null || type.isBlank()) throw new IllegalArgumentException("sites[].type пуст");
+        return type.strip().toLowerCase(Locale.ROOT);
+    }
+
     private static AppConfig bind(ObjectNode tree, Path path, Function<String, String> envResolver,
-                                  List<String> warnings, String context) throws IOException {
+                                  List<String> warnings, String context, boolean legacyJson) throws IOException {
+        return bind(tree, path, envResolver, warnings, context, legacyJson, null);
+    }
+
+    private static AppConfig bind(ObjectNode tree, Path path, Function<String, String> envResolver,
+                                  List<String> warnings, String context, boolean legacyJson, ObjectNode overlay) throws IOException {
         var env = new EnvExpansion(Objects.requireNonNull(envResolver));
         try {
-            return convert(MAPPER.treeToValue(env.expand(tree), RawConfig.class), path, warnings);
+            if (overlay != null) mergeYaml(tree, overlay, env);
+            return convert(MAPPER.treeToValue(env.expand(tree), RawConfig.class), path, warnings, legacyJson);
         } catch (JsonProcessingException ex) {
             throw new IOException("Некорректный конфиг: проверьте типы значений" + context);
         } catch (EnvResolutionException ex) {
@@ -280,7 +299,7 @@ public final class ConfigLoader {
         return duration;
     }
 
-    private static AppConfig convert(RawConfig raw, Path path, List<String> warnings) {
+    private static AppConfig convert(RawConfig raw, Path path, List<String> warnings, boolean legacyJson) {
         var ids = new java.util.HashSet<String>();
         List<AppConfig.Category> categories = list(raw.categories()).stream().map(category -> {
             String id = category.id();
@@ -292,19 +311,15 @@ public final class ConfigLoader {
             return new AppConfig.Category(id, blankDefault(category.label(), id).strip(), categoryQueries,
                     list(category.includeKeywords()), list(category.excludeKeywords()));
         }).toList();
-        List<AppConfig.Query> queries = categories.isEmpty() ? validatedQueries(raw.queries()) : List.of();
+        List<AppConfig.Query> queries = legacyJson && categories.isEmpty() ? validatedQueries(raw.queries()) : List.of();
         List<AppConfig.Site> sites = list(raw.sites()).stream().map(site -> {
-            if (site.type() == null || site.type().isBlank()) throw new IllegalArgumentException("sites[].type пуст");
-            String type = site.type().strip().toLowerCase(Locale.ROOT);
+            String type = normalizeSiteType(site.type());
             String url = site.url();
             if (on(site.enabled()) && SUPPORTED_TYPES.contains(type)) {
                 URI uri = URI.create(url == null ? "" : url);
                 if (uri.getHost() == null || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
                     throw new IllegalArgumentException("sites[].url: ожидается HTTP(S) URL для " + type);
                 }
-            }
-            if (on(site.enabled()) && type.equals("trudvsem") && (site.region() == null || site.region().isBlank())) {
-                throw new IllegalArgumentException("sites[].region обязателен для trudvsem");
             }
             Integer timeout = site.timeoutSeconds();
             if (timeout != null && (timeout < 5 || timeout > 300)) {
@@ -315,30 +330,35 @@ public final class ConfigLoader {
             if (site.areaId() != null && site.areaId() <= 0) throw new IllegalArgumentException("sites[].areaId должен быть больше нуля");
             return new AppConfig.Site(type, on(site.enabled()), url, site.area(), site.areaId(), pages,
                     site.region() == null ? null : site.region().strip(), site.city() == null ? null : site.city().strip(),
-                    timeout, path.getParent().resolve("sources"), site.maxPages() != null);
+                    site.location() == null ? null : site.location().strip(), timeout,
+                    path.getParent().resolve("sources"), site.maxPages() != null);
         }).toList();
-        RawFilters filters = raw.filters();
+        RawFilters rawFilters = raw.filters();
+        var filters = rawFilters == null ? new AppConfig.Filters(List.of(), List.of(), List.of()) : new AppConfig.Filters(
+                list(rawFilters.includeKeywords()), list(rawFilters.excludeKeywords()), list(rawFilters.excludeCompanies()));
+        if (categories.isEmpty()) {
+            if (legacyJson) {
+                categories = List.of(AppConfig.legacyCategory(queries, filters));
+            } else {
+                warnings = new ArrayList<>(warnings);
+                warnings.add("Не настроены категории (categories); задайте их в config.local.yaml. Поиск вакансий не выполняется");
+            }
+        }
         String dir = raw.storage() == null ? null : raw.storage().dataDir();
         Path dataDir = path.getParent().resolve(blankDefault(dir, "data")).normalize();
         var notices = notificationSettings(raw.notifications(), raw.emailProviders());
         return new AppConfig(parseInterval(raw.interval(), raw.intervalMinutes()), on(raw.runOnStart()), queries,
-                raw.levelWords() == null ? defaultLevelWords() : list(raw.levelWords()), sites,
-                filters == null ? new AppConfig.Filters(List.of(), List.of(), List.of()) : new AppConfig.Filters(
-                        list(filters.includeKeywords()), list(filters.excludeKeywords()), list(filters.excludeCompanies())),
+                legacyJson && raw.levelWords() == null ? LegacyLevelWords.VALUE : list(raw.levelWords()), sites, filters,
                 notices.windowsToast(), blankDefault(raw.userAgent(), USER_AGENT), dataDir, categories,
                 httpSettings(raw.http()), new AppConfig.PollingSettings(bounded("polling.concurrency",
                  raw.polling() == null ? null : raw.polling().concurrency(), 4, 1, 64)), uiSettings(raw.ui()), notices, warnings);
     }
 
-    private static List<String> defaultLevelWords() {
-        return DefaultLevelWords.VALUE;
-    }
-
-    private static final class DefaultLevelWords {
+    private static final class LegacyLevelWords {
         private static final List<String> VALUE = load();
         private static List<String> load() {
-            try (var stream = resource(DEFAULT_YAML)) {
-                var tree = readTree(stream, true, "Некорректный встроенный конфиг YAML", false);
+            try (var stream = resource(DEFAULT_JSON)) {
+                var tree = readTree(stream, false, "Некорректный встроенный конфиг JSON", false);
                 return List.copyOf(list(MAPPER.treeToValue(tree, RawConfig.class).levelWords()));
             } catch (IOException ex) {
                 throw new IllegalStateException("Не удалось прочитать встроенный конфиг", ex);
@@ -494,7 +514,7 @@ public final class ConfigLoader {
     private record RawCategory(String id, String label, List<AppConfig.Query> queries,
                                List<String> includeKeywords, List<String> excludeKeywords) { }
     private record RawSite(String type, Boolean enabled, String url, String area, Integer areaId, Integer maxPages,
-                           String region, String city, Integer timeoutSeconds) { }
+                            String region, String city, String location, Integer timeoutSeconds) { }
     private record RawFilters(List<String> includeKeywords, List<String> excludeKeywords, List<String> excludeCompanies) { }
     private record RawHttp(Integer defaultTimeoutSeconds, String browserUserAgent, Integer retries, Integer retryDelayMs,
                            Integer maxResponseBytes, Integer hhApiPauseSeconds) { }

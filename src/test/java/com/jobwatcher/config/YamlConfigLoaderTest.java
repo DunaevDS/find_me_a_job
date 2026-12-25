@@ -29,9 +29,11 @@ class YamlConfigLoaderTest {
                 # Общий конфиг с комментариями.
                 interval: 30m   # интервал можно менять без пересборки
                 runOnStart: false
-                queries:
-                  - text: java
-                    expandLevels: false
+                categories:
+                  - id: java
+                    queries:
+                      - text: java
+                        expandLevels: false
                 levelWords: [junior, middle]
                 sites:
                   - type: hh
@@ -50,7 +52,10 @@ class YamlConfigLoaderTest {
 
         assertEquals(Duration.ofMinutes(30), loaded.interval());
         assertFalse(loaded.runOnStart());
-        assertEquals(List.of(new AppConfig.Query("java", false)), loaded.queries());
+        assertTrue(loaded.queries().isEmpty());
+        assertEquals(1, loaded.categories().size());
+        assertEquals("java", loaded.categories().getFirst().id());
+        assertEquals(List.of(new AppConfig.Query("java", false)), loaded.categories().getFirst().queries());
         assertEquals(List.of("junior", "middle"), loaded.levelWords());
         assertEquals(1, loaded.sites().size());
         assertEquals("hh", loaded.sites().getFirst().type());
@@ -69,9 +74,11 @@ class YamlConfigLoaderTest {
         Path config = write("config.yaml", """
                 interval: 30m
                 runOnStart: false
-                queries:
-                  - text: java
-                    expandLevels: false
+                categories:
+                  - id: java
+                    queries:
+                      - text: java
+                        expandLevels: false
                 levelWords: [junior, middle]
                 userAgent: "${AGENT}"
                 filters:
@@ -115,7 +122,9 @@ class YamlConfigLoaderTest {
 
         assertEquals(Duration.ofHours(2), loaded.interval());
         assertFalse(loaded.runOnStart());
-        assertEquals(List.of(new AppConfig.Query("java", false)), loaded.queries());
+        assertTrue(loaded.queries().isEmpty());
+        assertEquals(List.of(new AppConfig.Query("java", false)),
+                loaded.categories().getFirst().queries());
         assertEquals(List.of("senior"), loaded.levelWords());
         assertEquals("TestAgent/1.0", loaded.userAgent());
         assertEquals(List.of("java", "jvm"), loaded.filters().includeKeywords());
@@ -206,6 +215,10 @@ class YamlConfigLoaderTest {
                 interval: 1h
                 queries:
                   - text: java
+                categories:
+                  - id: java
+                    queries:
+                      - text: java
                 """);
         Path local = write("config.local.yaml", "# только комментарий\n");
         AppConfig commented = ConfigLoader.load(config, name -> null);
@@ -459,8 +472,10 @@ class YamlConfigLoaderTest {
         write("config.local.yaml", """
                 interval: 2h
                 runOnStart: false
-                queries:
-                  - text: local
+                categories:
+                  - id: java
+                    queries:
+                      - text: local
                 """);
 
         AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.yaml"));
@@ -468,13 +483,16 @@ class YamlConfigLoaderTest {
         assertEquals(Duration.ofHours(12), defaults.interval());
         assertTrue(defaults.runOnStart());
         assertTrue(defaults.queries().isEmpty());
-        assertFalse(defaults.categories().isEmpty());
+        assertTrue(defaults.categories().isEmpty());
+        assertTrue(defaults.levelWords().isEmpty());
         assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("hh")));
-        assertTrue(defaults.loadWarnings().isEmpty(), defaults.loadWarnings().toString());
+        assertTrue(defaults.loadWarnings().stream()
+                .anyMatch(warning -> warning.toLowerCase(Locale.ROOT).contains("категор")),
+                defaults.loadWarnings().toString());
     }
 
     @Test
-    void loadMissingYamlCreatesSampleAndLocalExample() throws IOException {
+    void loadMissingYamlCreatesSampleWithoutLocalExample() throws IOException {
         Path dir = tempDir.resolve("nested");
         Path config = dir.resolve("config.yaml");
 
@@ -485,13 +503,103 @@ class YamlConfigLoaderTest {
         String absolute = config.toAbsolutePath().normalize().toString();
         assertNotNull(error.getMessage());
         assertTrue(error.getMessage().contains(absolute), error.getMessage());
-        Path example = dir.resolve("config.local.example.yaml");
-        assertTrue(Files.isRegularFile(example), "должен быть создан пример локального конфига: " + example);
-        assertTrue(Files.size(example) > 0, "пример локального конфига не должен быть пустым");
+        assertFalse(Files.exists(dir.resolve("config.local.example.yaml")),
+                "пример локального конфига не должен создаваться");
+        assertFalse(Files.exists(dir.resolve("config.local.yaml")),
+                "личный конфиг не должен создаваться автоматически");
 
         AppConfig loaded = ConfigLoader.load(config, name -> null);
-        assertFalse(loaded.categories().isEmpty());
+        assertTrue(loaded.categories().isEmpty());
         assertFalse(loaded.loadWarnings().isEmpty());
+        assertTrue(loaded.loadWarnings().stream()
+                .anyMatch(warning -> warning.toLowerCase(Locale.ROOT).contains("категор")),
+                loaded.loadWarnings().toString());
+    }
+
+    @Test
+    void yamlWithoutCategoriesLoadsEmptyQueriesAndWarnsAboutCategoriesAndMissingLocal() throws IOException {
+        Path config = write("config.yaml", """
+                interval: 1h
+                queries:
+                  - text: java
+                levelWords: [junior]
+                """);
+
+        AppConfig loaded = ConfigLoader.load(config, name -> null);
+
+        assertTrue(loaded.categories().isEmpty());
+        assertTrue(loaded.queries().isEmpty());
+        assertEquals(List.of("junior"), loaded.levelWords());
+        List<String> warnings = loaded.loadWarnings();
+        assertTrue(warnings.stream().anyMatch(warning -> warning.toLowerCase(Locale.ROOT).contains("категор")),
+                warnings.toString());
+        assertTrue(warnings.stream().anyMatch(warning -> {
+            String lower = warning.toLowerCase(Locale.ROOT);
+            return lower.contains("local") || lower.contains("не найден");
+        }), warnings.toString());
+    }
+
+    @Test
+    void mergesSitesByTypeWithLocalOverridesAndReplacesOtherLists() throws IOException {
+        Path config = write("config.yaml", """
+                interval: 1h
+                categories:
+                  - id: java
+                    queries:
+                      - text: java
+                  - id: support
+                    queries:
+                      - text: support
+                levelWords: [junior, middle]
+                sites:
+                  - {type: hh, enabled: true, url: "https://hh.ru/", area: Тюмень, areaId: 95, maxPages: 2}
+                  - {type: habr, enabled: true, url: "https://career.habr.com", maxPages: 2}
+                  - {type: trudvsem, enabled: true, url: "https://trudvsem.ru/", maxPages: 1}
+                """);
+        write("config.local.yaml", """
+                categories:
+                  - id: ops
+                    queries:
+                      - text: operator
+                levelWords: [senior]
+                sites:
+                  - {type: HH, maxPages: 5}
+                  - {type: trudvsem, region: "7200000000000"}
+                  - {type: dreamjob, enabled: false, url: "https://dreamjob.ru/", maxPages: 1}
+                """);
+
+        AppConfig loaded = ConfigLoader.load(config, name -> null);
+
+        assertEquals(List.of("ops"), loaded.categories().stream().map(AppConfig.Category::id).toList());
+        assertEquals(List.of(new AppConfig.Query("operator", false)), loaded.categories().getFirst().queries());
+        assertEquals(List.of("senior"), loaded.levelWords());
+        assertTrue(loaded.loadWarnings().isEmpty(), loaded.loadWarnings().toString());
+
+        assertEquals(List.of("hh", "habr", "trudvsem", "dreamjob"),
+                loaded.sites().stream().map(AppConfig.Site::type).toList());
+
+        AppConfig.Site hh = loaded.sites().get(0);
+        assertTrue(hh.enabled());
+        assertEquals("https://hh.ru/", hh.url());
+        assertEquals("Тюмень", hh.area());
+        assertEquals(Integer.valueOf(95), hh.areaId());
+        assertEquals(5, hh.maxPages(), "поле из локального конфига переопределяет значение по типу");
+
+        AppConfig.Site habr = loaded.sites().get(1);
+        assertTrue(habr.enabled());
+        assertEquals("https://career.habr.com", habr.url());
+        assertEquals(2, habr.maxPages(), "сайт без локального переопределения сохраняется");
+
+        AppConfig.Site trudvsem = loaded.sites().get(2);
+        assertTrue(trudvsem.enabled());
+        assertEquals("https://trudvsem.ru/", trudvsem.url());
+        assertEquals("7200000000000", trudvsem.region());
+        assertEquals(1, trudvsem.maxPages());
+
+        AppConfig.Site dreamjob = loaded.sites().get(3);
+        assertFalse(dreamjob.enabled());
+        assertEquals("https://dreamjob.ru/", dreamjob.url());
+        assertEquals(1, dreamjob.maxPages());
     }
 
     @Test
@@ -516,6 +624,10 @@ class YamlConfigLoaderTest {
     private Path writeProvidersConfig() throws IOException {
         return write("config.yaml", """
                 queries: []
+                categories:
+                  - id: java
+                    queries:
+                      - text: java
                 emailProviders:
                   yandex:
                     smtpHost: smtp.yandex.ru

@@ -219,7 +219,7 @@ class ConfigLoaderTest {
 
     @Test
     void defaultsExcludeTestingVacanciesByTitle() throws Exception {
-        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+        AppConfig defaults = loadLegacyDefaultJson();
 
         AppConfig.Category java = defaults.categories().stream()
                 .filter(category -> category.id().equals("java")).findFirst().orElseThrow();
@@ -240,7 +240,7 @@ class ConfigLoaderTest {
 
     @Test
     void defaultsContainJavaAndSupportCategoriesWithLegacyCompatibleFilters() throws Exception {
-        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+        AppConfig defaults = loadLegacyDefaultJson();
 
         assertEquals(List.of("java", "support"),
                 defaults.categories().stream().map(AppConfig.Category::id).toList());
@@ -437,6 +437,44 @@ class ConfigLoaderTest {
     }
 
     @Test
+    void loadAcceptsTrudvsemWithoutRegionAndParsesLinkedinLocation() throws IOException {
+        Path config = tempDir.resolve("global-trudvsem.json");
+        Files.writeString(config, """
+                {
+                  "queries": [],
+                  "sites": [
+                    {"type": "trudvsem", "enabled": true, "url": "https://trudvsem.ru/"},
+                    {"type": "trudvsem", "enabled": true, "url": "https://trudvsem.ru/", "region": "   "},
+                    {"type": "linkedin", "enabled": true, "url": "https://www.linkedin.com/",
+                     "location": "  Россия  ", "maxPages": 1},
+                    {"type": "linkedin", "enabled": false, "url": "https://www.linkedin.com/"}
+                  ]
+                }
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config);
+
+        assertEquals(4, loaded.sites().size());
+        AppConfig.Site missingRegion = loaded.sites().get(0);
+        assertEquals("trudvsem", missingRegion.type());
+        assertTrue(missingRegion.enabled());
+        assertNull(missingRegion.region());
+
+        AppConfig.Site blankRegion = loaded.sites().get(1);
+        assertEquals("", blankRegion.region());
+
+        AppConfig.Site linkedin = loaded.sites().get(2);
+        assertEquals("linkedin", linkedin.type());
+        assertTrue(linkedin.enabled());
+        assertEquals("Россия", linkedin.location());
+        assertEquals(1, linkedin.maxPages());
+
+        AppConfig.Site disabledLinkedin = loaded.sites().get(3);
+        assertFalse(disabledLinkedin.enabled());
+        assertNull(disabledLinkedin.location());
+    }
+
+    @Test
     void loadAcceptsTimeoutSecondsBoundariesFiveAndThreeHundred() throws IOException {
         Path config = tempDir.resolve("timeouts.json");
         Files.writeString(config, """
@@ -461,8 +499,6 @@ class ConfigLoaderTest {
     void loadRejectsInvalidNewSiteFields() throws IOException {
         Path config = tempDir.resolve("bad-new-sites.json");
         List<String> invalidConfigs = List.of(
-                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\"}]}",
-                "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"   \"}]}",
                 "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":4}]}",
                 "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":301}]}",
                 "{\"queries\":[],\"sites\":[{\"type\":\"trudvsem\",\"enabled\":true,\"url\":\"https://trudvsem.ru/\",\"region\":\"7200000000000\",\"timeoutSeconds\":0}]}",
@@ -471,7 +507,8 @@ class ConfigLoaderTest {
                 "{\"queries\":[],\"sites\":[{\"type\":\"zarplata\",\"enabled\":true,\"url\":\"ftp://tyumen.zarplata.ru/\"}]}",
                 "{\"queries\":[],\"sites\":[{\"type\":\"superjob\",\"enabled\":true,\"url\":\"tyumen.superjob.ru\"}]}",
                 "{\"queries\":[],\"sites\":[{\"type\":\"gorodrabot\",\"enabled\":true,\"url\":\"\"}]}",
-                "{\"queries\":[],\"sites\":[{\"type\":\"zarplata\",\"enabled\":true,\"url\":\"https://tyumen.zarplata.ru/\",\"timeoutSeconds\":301}]}"
+                "{\"queries\":[],\"sites\":[{\"type\":\"zarplata\",\"enabled\":true,\"url\":\"https://tyumen.zarplata.ru/\",\"timeoutSeconds\":301}]}",
+                "{\"queries\":[],\"sites\":[{\"type\":\"linkedin\",\"enabled\":true,\"url\":\"ftp://www.linkedin.com/\"}]}"
         );
         for (String json : invalidConfigs) {
             Files.writeString(config, json, StandardCharsets.UTF_8);
@@ -481,34 +518,50 @@ class ConfigLoaderTest {
     }
 
     @Test
-    void defaultsIncludeConfiguredNewSourcesAndDisabledAvito() throws IOException {
-        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.json"));
+    void defaultsHaveNoCategoriesAndUseGenericSites() throws IOException {
+        AppConfig defaults = ConfigLoader.defaults(tempDir.resolve("config.yaml"));
+
+        assertTrue(defaults.categories().isEmpty());
+        assertTrue(defaults.queries().isEmpty());
+        assertTrue(defaults.levelWords().isEmpty());
+        assertTrue(defaults.loadWarnings().stream()
+                .anyMatch(warning -> warning.toLowerCase(java.util.Locale.ROOT).contains("категор")),
+                defaults.loadWarnings().toString());
 
         AppConfig.Site trudvsem = defaults.sites().stream()
                 .filter(site -> site.type().equals("trudvsem")).findFirst().orElseThrow();
         assertTrue(trudvsem.enabled());
         assertEquals("https://trudvsem.ru/", trudvsem.url());
-        assertEquals("7200000000000", trudvsem.region());
+        assertNull(trudvsem.region());
         assertEquals(Integer.valueOf(90), trudvsem.timeoutSeconds());
         assertEquals(1, trudvsem.maxPages());
 
         AppConfig.Site superjob = defaults.sites().stream()
                 .filter(site -> site.type().equals("superjob")).findFirst().orElseThrow();
         assertTrue(superjob.enabled());
-        assertEquals("Тюмень", superjob.city());
+        assertEquals("https://www.superjob.ru/", superjob.url());
+        assertNull(superjob.city());
 
-        assertTrue(defaults.sites().stream().anyMatch(site ->
-                site.type().equals("zarplata") && site.enabled() && "tyumen.zarplata.ru".equals(
-                        java.net.URI.create(site.url()).getHost())));
-        assertTrue(defaults.sites().stream().anyMatch(site ->
-                site.type().equals("gorodrabot") && site.enabled() && "tumen.gorodrabot.ru".equals(
-                        java.net.URI.create(site.url()).getHost())));
-        assertTrue(defaults.sites().stream().anyMatch(site ->
-                site.type().equals("avito") && !site.enabled()));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("hh") && site.enabled()
+                && site.url().equals("https://hh.ru/")));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("habr") && site.enabled()
+                && site.url().equals("https://career.habr.com")));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("zarplata") && site.enabled()
+                && site.url().equals("https://www.zarplata.ru/")));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("gorodrabot") && site.enabled()
+                && site.url().equals("https://gorodrabot.ru/")));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("avito") && !site.enabled()
+                && site.url().equals("https://www.avito.ru/vakansii")));
         assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("hirehi") && site.enabled()
                 && site.url().equals("https://hirehi.ru/") && site.maxPages() == 2));
         assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("dreamjob") && site.enabled()
                 && site.url().equals("https://dreamjob.ru/") && site.maxPages() == 1));
+        assertTrue(defaults.sites().stream().anyMatch(site -> site.type().equals("linkedin") && !site.enabled()
+                && site.url().equals("https://www.linkedin.com/") && site.location().isEmpty()
+                && site.maxPages() == 1));
+
+        assertTrue(defaults.sites().stream().allMatch(site -> site.area() == null && site.areaId() == null
+                && site.region() == null && site.city() == null), "общие defaults не должны содержать городские параметры");
     }
 
     @Test
@@ -885,6 +938,15 @@ class ConfigLoaderTest {
 
         assertFalse(defaults.sites().isEmpty());
         assertTrue(defaults.sites().stream().allMatch(site -> expected.equals(site.templatesDir())));
+    }
+
+    private AppConfig loadLegacyDefaultJson() throws IOException {
+        Path config = tempDir.resolve("legacy-default.json");
+        try (var stream = ConfigLoader.class.getResourceAsStream("/default-config.json")) {
+            assertNotNull(stream);
+            Files.copy(stream, config);
+        }
+        return ConfigLoader.load(config, name -> null);
     }
 
     @Test

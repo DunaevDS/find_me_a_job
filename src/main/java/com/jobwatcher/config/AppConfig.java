@@ -21,8 +21,7 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         levelWords = List.copyOf(levelWords);
         sites = List.copyOf(sites);
         loadWarnings = List.copyOf(loadWarnings);
-        categories = categories.isEmpty() ? List.of(new Category("java", "Java", queries,
-                filters.includeKeywords(), filters.excludeKeywords())) : List.copyOf(categories);
+        categories = List.copyOf(categories);
     }
 
     public AppConfig(Duration interval, boolean runOnStart, List<Query> queries, List<String> levelWords,
@@ -43,7 +42,12 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
 
     public AppConfig(Duration interval, boolean runOnStart, List<Query> queries, List<String> levelWords,
                      List<Site> sites, Filters filters, boolean windowsToast, String userAgent, Path dataDir) {
-        this(interval, runOnStart, queries, levelWords, sites, filters, windowsToast, userAgent, dataDir, List.of());
+        this(interval, runOnStart, queries, levelWords, sites, filters, windowsToast, userAgent, dataDir,
+                List.of(legacyCategory(queries, filters)));
+    }
+
+    static Category legacyCategory(List<Query> queries, Filters filters) {
+        return new Category("java", "Java", queries, filters.includeKeywords(), filters.excludeKeywords());
     }
 
     public Map<String, String> categoryLabels() {
@@ -219,7 +223,13 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
     }
 
     public record Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
-                       String region, String city, Integer timeoutSeconds, Path templatesDir, boolean maxPagesConfigured) {
+                       String region, String city, String location, Integer timeoutSeconds, Path templatesDir,
+                       boolean maxPagesConfigured) {
+        public Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
+                    String region, String city, Integer timeoutSeconds, Path templatesDir, boolean maxPagesConfigured) {
+            this(type, enabled, url, area, areaId, maxPages, region, city, null, timeoutSeconds, templatesDir,
+                    maxPagesConfigured);
+        }
         public Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
                     String region, String city, Integer timeoutSeconds, Path templatesDir) {
             this(type, enabled, url, area, areaId, maxPages, region, city, timeoutSeconds, templatesDir, maxPages > 0);

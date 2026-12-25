@@ -46,7 +46,6 @@ public final class TrudvsemSource implements VacancySource {
     public List<Vacancy> search(Site site, String query, String userAgent) throws IOException, InterruptedException {
         SourceTemplate template = SourceTemplate.load(SOURCE, site.templatesDir());
         String region = normalize(site.region());
-        if (region.isEmpty()) throw new IOException(LABEL + ": укажите код региона (region)");
         int pageSize = template.number("api.pageSize", 100);
         String offsetParam = template.value("api.pageParam");
         Map<String, String> parameters = template.parameters("api.parameters");
@@ -108,7 +107,7 @@ public final class TrudvsemSource implements VacancySource {
             String id = jsonText(field(item, template, "id"));
             Link link = template.vacancyLink(template.value("link.baseUrl"),
                     first(jsonText(field(item, template, "url")), jsonText(field(item, template, "alternateUrl"))));
-            if (code.isEmpty() || title.isEmpty() || link == null || !link.id().equals(id)) {
+            if ((!region.isEmpty() && code.isEmpty()) || title.isEmpty() || link == null || !link.id().equals(id)) {
                 broken++;
                 warnBroken.accept(i + 1);
                 continue;

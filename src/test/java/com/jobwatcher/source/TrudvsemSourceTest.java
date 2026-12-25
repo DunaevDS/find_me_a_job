@@ -86,6 +86,20 @@ class TrudvsemSourceTest {
     }
 
     @Test
+    void emptyOrBlankRegionReturnsVacanciesFromAllRegions() throws Exception {
+        String json = response(2,
+                vacancyJson("1", "7700000000000", "Java Москва", "1137608000881", ""),
+                vacancyJson("2", REGION, "Java Тюмень", "1137608000881", ""));
+
+        assertEquals(List.of("1", "2"), TrudvsemSource.parseJson(json, null, "java")
+                .stream().map(Vacancy::externalId).toList());
+        assertEquals(List.of("1", "2"), TrudvsemSource.parseJson(json, "", "java")
+                .stream().map(Vacancy::externalId).toList());
+        assertEquals(List.of("1", "2"), TrudvsemSource.parseJson(json, "   ", "java")
+                .stream().map(Vacancy::externalId).toList());
+    }
+
+    @Test
     void returnsEmptyListForEmptyOrRegionFilteredOutResults() throws Exception {
         assertTrue(TrudvsemSource.parseJson(response(0), REGION, "java").isEmpty());
 
@@ -290,6 +304,28 @@ class TrudvsemSourceTest {
         SourceSupport.HttpStatusException error = assertThrows(SourceSupport.HttpStatusException.class,
                 () -> source.search(site(REGION, 2, null), "java", "UA/1.0"));
         assertEquals(500, error.statusCode());
+    }
+
+    @Test
+    void searchWithoutRegionSearchesGlobally() throws Exception {
+        List<URI> requests = new ArrayList<>();
+        SourceSupport.Transport transport = (uri, userAgent, accept) -> {
+            requests.add(uri);
+            return new SourceSupport.Response(200,
+                    response(2,
+                            vacancyJson("1", "7700000000000", "Java Москва", "1137608000881", ""),
+                            vacancyJson("2", REGION, "Java Тюмень", "1137608000881", "")));
+        };
+        TrudvsemSource source = new TrudvsemSource(transport, message -> { });
+
+        List<Vacancy> withoutRegion = source.search(site(null, 1, null), "java", "UA/1.0");
+        List<Vacancy> blankRegion = source.search(site("   ", 1, null), "java", "UA/1.0");
+
+        assertEquals(List.of("1", "2"), withoutRegion.stream().map(Vacancy::externalId).toList());
+        assertEquals(List.of("1", "2"), blankRegion.stream().map(Vacancy::externalId).toList());
+        assertEquals(2, requests.size());
+        assertTrue(requests.stream().allMatch(uri -> uri.getQuery().contains("text=java")),
+                requests.toString());
     }
 
     @Test

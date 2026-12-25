@@ -9,6 +9,7 @@ import com.jobwatcher.source.GorodrabotSource;
 import com.jobwatcher.source.HabrSource;
 import com.jobwatcher.source.HhSource;
 import com.jobwatcher.source.HireHiSource;
+import com.jobwatcher.source.LinkedinSource;
 import com.jobwatcher.source.SuperjobSource;
 import com.jobwatcher.source.TrudvsemSource;
 import com.jobwatcher.source.VacancySource;
@@ -40,6 +41,7 @@ public final class PollEngine implements AutoCloseable {
     private final NotificationDispatcher dispatcher;
     private final Map<String, VacancySource> sourceOverrides;
     private HttpClient client;
+    private HttpClient guestClient;
     private Map<String, VacancySource> sources = Map.of();
     private AppConfig.HttpSettings httpSettings;
     private volatile boolean closed;
@@ -61,13 +63,18 @@ public final class PollEngine implements AutoCloseable {
         if (sourceOverrides != null) return sourceOverrides;
         if (settings.equals(httpSettings)) return sources;
         if (client != null) client.shutdownNow();
-        client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(settings.defaultTimeoutSeconds()))
+        if (guestClient != null) guestClient.shutdownNow();
+        Duration connectTimeout = Duration.ofSeconds(settings.defaultTimeoutSeconds());
+        client = HttpClient.newBuilder().connectTimeout(connectTimeout)
                 .followRedirects(HttpClient.Redirect.NORMAL).build();
-        sources = Map.of("hh", new HhSource(client, log, settings), "habr", new HabrSource(client, log, settings),
-                "trudvsem", new TrudvsemSource(client, log, settings), "zarplata", new ZarplataSource(client, log, settings),
-                "superjob", new SuperjobSource(client, log, settings), "gorodrabot", new GorodrabotSource(client, log, settings),
-                "hirehi", new HireHiSource(client, log, settings), "dreamjob", new DreamjobSource(client, log, settings),
-                "workaem", new WorkaemSource(client, log, settings), "vacario", new VacarioSource(client, log, settings));
+        guestClient = HttpClient.newBuilder().connectTimeout(connectTimeout)
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+        sources = Map.ofEntries(Map.entry("hh", new HhSource(client, log, settings)), Map.entry("habr", new HabrSource(client, log, settings)),
+                Map.entry("trudvsem", new TrudvsemSource(client, log, settings)), Map.entry("zarplata", new ZarplataSource(client, log, settings)),
+                Map.entry("superjob", new SuperjobSource(client, log, settings)), Map.entry("gorodrabot", new GorodrabotSource(client, log, settings)),
+                Map.entry("hirehi", new HireHiSource(client, log, settings)), Map.entry("dreamjob", new DreamjobSource(client, log, settings)),
+                Map.entry("workaem", new WorkaemSource(client, log, settings)), Map.entry("vacario", new VacarioSource(client, log, settings)),
+                Map.entry("linkedin", new LinkedinSource(guestClient, log, settings)));
         httpSettings = settings;
         return sources;
     }
@@ -203,7 +210,8 @@ public final class PollEngine implements AutoCloseable {
     private record TaskResult(boolean success, List<Vacancy> vacancies) { }
 
     static VacancyStore store(AppConfig config) {
-        return new VacancyStore(config.dataDir(), config.categories().getFirst().id(), config.categoryLabels());
+        String defaultCategory = config.categories().isEmpty() ? "java" : config.categories().getFirst().id();
+        return new VacancyStore(config.dataDir(), defaultCategory, config.categoryLabels());
     }
 
     Map<String, String> sourceLabels(AppConfig config) {
@@ -224,6 +232,7 @@ public final class PollEngine implements AutoCloseable {
             closed = true;
             if (pollingThread != null && pollingThread != Thread.currentThread()) pollingThread.interrupt();
             if (client != null) client.shutdownNow();
+            if (guestClient != null) guestClient.shutdownNow();
         }
         notifier.close();
     }

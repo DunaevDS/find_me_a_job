@@ -1,0 +1,25 @@
+{
+  "search": {
+    "baseUrl": "https://www.linkedin.com",
+    "path": "/jobs-guest/jobs/api/seeMoreJobPostings/search",
+    "maxPagesDefault": 2,
+    "pageSize": 25
+  },
+  "allowedHosts": ["linkedin.com"],
+  "vacancyPathRegex": "/jobs/view/(?:[^/]+-)?([0-9]+)/?",
+  "cardSelector": ".base-card, .job-search-card, .result-card.job-result-card",
+  "anchorSelector": "a.base-card__full-link[href], a.result-card__full-card-link[href], a[href*='/jobs/view/']",
+  "selectors": {
+    "accessWall": "form[action*='/login'], form[action*='/checkpoint/'], .authwall, #challenge-form",
+    "empty": ".jobs-search__no-results-banner, .jobs-search-no-results-banner"
+  },
+  "fields": {
+    "link": {"attribute": "href"},
+    "title": ".base-search-card__title, .result-card__title",
+    "company": ".base-search-card__subtitle, .result-card__subtitle",
+    "city": ".job-search-card__location, .job-result-card__location",
+    "salary": ".job-search-card__salary-info, .job-result-card__salary-info",
+    "publishedAt": {"selector": "time[datetime]", "attribute": "datetime"},
+    "details": ".job-search-card__snippet, .job-result-card__snippet"
+  }
+}
