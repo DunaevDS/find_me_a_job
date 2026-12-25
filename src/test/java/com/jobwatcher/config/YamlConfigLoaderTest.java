@@ -24,6 +24,69 @@ class YamlConfigLoaderTest {
     Path tempDir;
 
     @Test
+    void themeDefaultsToLightAndLocalThemeOverridesSharedTheme() throws IOException {
+        Path config = write("config.yaml", "ui: {windowWidth: 970}\n");
+        assertEquals("light", ConfigLoader.load(config).ui().theme());
+        assertEquals("light", new AppConfig.UiSettings(List.of(60), 200, 1200, 750).theme());
+        assertEquals("light", new AppConfig.UiSettings(List.of(60), 200, 1200, 750, List.of("1h")).theme());
+
+        write("config.yaml", "ui: {windowWidth: 970, theme: gray}\n");
+        assertEquals("gray", ConfigLoader.load(config).ui().theme());
+
+        write("config.local.yaml", "ui: {theme: '${THEME}'}\n");
+        var ui = ConfigLoader.load(config, name -> "oled").ui();
+        assertEquals("oled", ui.theme());
+        assertEquals(970, ui.windowWidth());
+    }
+
+    @Test
+    void rejectsInvalidThemeValuesWithoutEchoingTheInput() throws IOException {
+        for (String value : List.of("UNSUPPORTED_VALUE", "'gray '", "GRAY", "42", "false", "[]", "null", "''")) {
+            Path config = write("config.yaml", "ui: {theme: " + value + "}\n");
+            var failure = assertThrows(IOException.class, () -> ConfigLoader.load(config), value);
+            assertTrue(failure.getMessage().contains("ui.theme"));
+            assertFalse(failure.getMessage().contains("UNSUPPORTED_VALUE"));
+        }
+    }
+
+    @Test
+    void normalizesTablePreferencesAndKeepsThemWhenChangingTheme() throws IOException {
+        Path config = write("config.yaml", "ui: {theme: gray, windowWidth: 970, levelFilter: [senior]}\n");
+        write("config.local.yaml", """
+                ui:
+                  hiddenColumns: [' Company ', TITLE, unknown, null, company, salary]
+                  levelFilter: [Middle, none, unknown, middle]
+                """);
+
+        var loaded = ConfigLoader.load(config);
+        assertEquals(List.of("company", "salary"), loaded.ui().hiddenColumns());
+        assertEquals(List.of("middle", "none"), loaded.ui().levelFilter());
+        assertEquals(970, loaded.ui().windowWidth());
+        var themed = loaded.withTheme("oled").ui();
+        assertEquals("oled", themed.theme());
+        assertEquals(loaded.ui().hiddenColumns(), themed.hiddenColumns());
+        assertEquals(loaded.ui().levelFilter(), themed.levelFilter());
+        var legacy = new AppConfig.UiSettings(List.of(60), 200, 1200, 750, List.of("1h"), "gray");
+        assertEquals(List.of(), legacy.hiddenColumns());
+        assertEquals(List.of(), legacy.levelFilter());
+    }
+
+    @Test
+    void loadsCompanyFilterOverrideAndPreservesItWhenChangingTheme() throws IOException {
+        Path config = write("config.yaml", "ui: {companyFilter: [Shared]}\n");
+        assertEquals(List.of("Shared"), ConfigLoader.load(config).ui().companyFilter());
+        write("config.local.yaml", "ui: {companyFilter: [' Acme ', acme, Acme, null, '', '  ']}\n");
+
+        var loaded = ConfigLoader.load(config);
+        assertEquals(List.of("Acme", "acme", ""), loaded.ui().companyFilter());
+        assertEquals(loaded.ui().companyFilter(), loaded.withTheme("oled").ui().companyFilter());
+        assertEquals(List.of(), AppConfig.UiSettings.defaults().companyFilter());
+        var oldSignature = new AppConfig.UiSettings(List.of(60), 200, 1200, 750, List.of("1h"), "gray",
+                List.of("salary"), List.of("senior"));
+        assertEquals(List.of(), oldSignature.companyFilter());
+    }
+
+    @Test
     void loadsYamlWithCommentsAndDefaultsAndKeepsLocalOverrides() throws IOException {
         Path config = write("config.yaml", """
                 # Общий конфиг с комментариями.

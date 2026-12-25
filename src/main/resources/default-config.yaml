@@ -20,6 +20,7 @@ sites:
   - {type: workaem, enabled: true, url: "https://www.workaem.com/", maxPages: 2}
   - {type: vacario, enabled: true, url: "https://vacario.ru/", maxPages: 2}
   - {type: linkedin, enabled: false, url: "https://www.linkedin.com/", location: "", maxPages: 1}
+  - {type: companies, enabled: true, companiesFile: companies.yaml}
 
 filters:
   excludeCompanies: []
@@ -34,6 +35,10 @@ polling:
   concurrency: 8  # Общий лимит параллельных задач (1–64)
   maxPerHost: 2  # Лимит задач к одному хосту (1–16)
 ui:
+  companyFilter: []  # Названия компаний; "" — без компании; [] — все.
+  hiddenColumns: []  # ID через запятую, например [query, level]; title всегда видна.
+  levelFilter: []  # Например [middle, senior]; none — без уровня; [] — все.
+  theme: light  # light | gray | oled; меню ☰ сохраняет выбор в config.local.yaml
   intervalPresets: ["1h", "2h", "3h", "6h", "12h", "24h"]
   logMaxLines: 200
   windowWidth: 1200

@@ -89,11 +89,27 @@ class UiLogicTest {
     }
 
     @Test
-    void returnsNewSelectedKeysInInputOrder() {
-        assertEquals(List.of("habr:2", "hh:1"), UiLogic.selectedNewKeys(List.of(
-                vacancy("2", true, "java", "habr"), vacancy("seen", false, "java", "hh"),
+    void marksOnlyNewRowsInMixedSelectionInInputOrder() {
+        assertEquals(new UiLogic.MarkAction(true, List.of("habr:2", "hh:1")), UiLogic.markAction(List.of(
+                vacancy("seen", false, "java", "hh"), vacancy("2", true, "java", "habr"),
                 vacancy("1", true, "java", "hh"))));
-        assertTrue(UiLogic.selectedNewKeys(List.of()).isEmpty());
+    }
+
+    @Test
+    void marksNewSelectionViewed() {
+        assertEquals(new UiLogic.MarkAction(true, List.of("hh:1")),
+                UiLogic.markAction(List.of(vacancy("1", true, "java", "hh"))));
+    }
+
+    @Test
+    void marksEntirelyViewedSelectionUnviewedInInputOrder() {
+        assertEquals(new UiLogic.MarkAction(false, List.of("habr:2", "hh:1")), UiLogic.markAction(List.of(
+                vacancy("2", false, "java", "habr"), vacancy("1", false, "java", "hh"))));
+    }
+
+    @Test
+    void emptySelectionKeepsDefaultActionWithNoKeys() {
+        assertEquals(new UiLogic.MarkAction(true, List.of()), UiLogic.markAction(List.of()));
     }
 
     @Test
@@ -120,6 +136,74 @@ class UiLogicTest {
         assertEquals(List.of(Duration.ofMinutes(25), Duration.ofMinutes(45), override),
                 UiLogic.intervalOptions(settings(25, 45), override));
         assertEquals(List.of(override), UiLogic.intervalOptions(settings(), override));
+    }
+
+    @Test
+    void levelCatalogDeduplicatesAliasesAndKeepsInternCompatibleWithDetectedJunior() {
+        assertEquals(List.of("middle", "junior", "lead", "none"),
+                UiLogic.levelCatalog(List.of("мидл", "MIDDLE", "стажёр", "junior", "ведущий", "unknown")));
+    }
+
+    @Test
+    void levelFilterMatchesSeveralLevelsAndUngradedOrEverythingWhenEmpty() {
+        assertTrue(UiLogic.matchesLevel("Middle", Set.of("middle")));
+        assertFalse(UiLogic.matchesLevel("senior", Set.of("middle")));
+        assertTrue(UiLogic.matchesLevel("senior", Set.of("middle", "senior")));
+        assertTrue(UiLogic.matchesLevel("—", Set.of("none")));
+        assertTrue(UiLogic.matchesLevel(" ", Set.of("none")));
+        assertTrue(UiLogic.matchesLevel(null, Set.of()));
+        assertFalse(UiLogic.matchesLevel(null, Set.of("middle")));
+    }
+
+    @Test
+    void combinesAllFourFilters() {
+        var vacancy = new Vacancy("hh", "1", "Java", "", "", "", OLD, "", "java", "middle", "", "java");
+        var row = new StoredVacancy(vacancy, OLD, OLD, true);
+        assertTrue(UiLogic.matches(row, true, JAVA, HH, Set.of("middle")));
+        assertFalse(UiLogic.matches(row, true, JAVA, HH, Set.of("lead")));
+        assertFalse(UiLogic.matches(row, true, JAVA, Set.of("habr"), Set.of("middle")));
+        assertFalse(UiLogic.matches(row, true, Set.of("other"), HH, Set.of("middle")));
+        assertFalse(UiLogic.matches(new StoredVacancy(vacancy, OLD, OLD, false), true, JAVA, HH, Set.of("middle")));
+    }
+
+    @Test
+    void hidesOnlyKnownOptionalColumns() {
+        assertEquals(List.of("query", "level"), com.jobwatcher.config.TablePreferences.normalizeHidden(
+                List.of("title", "unknown", "query", "QUERY", "level")));
+        assertEquals(9, com.jobwatcher.config.TablePreferences.normalizeHidden(
+                com.jobwatcher.config.TablePreferences.COLUMN_IDS).size());
+    }
+
+    @Test
+    void companyFilterUsesExactTrimmedNamesAndExplicitEmptyCompany() {
+        assertTrue(UiLogic.matchesCompany("  Example, LLC  ", Set.of("Example, LLC", "Other")));
+        assertFalse(UiLogic.matchesCompany("example, LLC", Set.of("Example, LLC")));
+        assertTrue(UiLogic.matchesCompany(null, Set.of("")));
+        assertTrue(UiLogic.matchesCompany("  ", Set.of("")));
+        assertFalse(UiLogic.matchesCompany("Example", Set.of("")));
+        assertTrue(UiLogic.matchesCompany("Example", Set.of()));
+        assertEquals(List.of("Acme", ""), com.jobwatcher.config.TablePreferences.normalizeCompanies(List.of(" Acme ", " ", "Acme")));
+    }
+
+    @Test
+    void companyFilterCombinesWithLevelAndExistingSelections() {
+        var vacancy = new Vacancy("hh", "1", "Java", " Example ", "", "", OLD, "", "java", "middle", "", "java");
+        var row = new StoredVacancy(vacancy, OLD, OLD, true);
+        assertTrue(UiLogic.matches(row, true, JAVA, HH, Set.of("middle"), Set.of("Example")));
+        assertFalse(UiLogic.matches(row, true, JAVA, HH, Set.of("middle"), Set.of("example")));
+        assertFalse(UiLogic.matches(row, true, JAVA, HH, Set.of("senior"), Set.of("Example")));
+    }
+
+    @Test
+    void pollingButtonRemainsEnabledAndSwitchesToCancel() {
+        var idle = UiLogic.pollButton(false, true);
+        assertEquals("Обновить список", idle.label());
+        assertFalse(idle.cancel());
+        var running = UiLogic.pollButton(true, true);
+        assertEquals("Остановить поиск", running.label());
+        assertTrue(running.enabled());
+        assertTrue(running.cancel());
+        assertFalse(UiLogic.pollButton(false, false).enabled());
     }
 
     private static UiSettings settings(Integer... intervals) {

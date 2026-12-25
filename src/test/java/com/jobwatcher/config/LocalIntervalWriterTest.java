@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -16,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LocalIntervalWriterTest {
     @TempDir Path directory;
@@ -188,6 +190,198 @@ class LocalIntervalWriterTest {
                     throw new IOException();
                 }));
         assertContents(concurrent);
+        assertNoTemporaryFiles();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"light", "'light'", "\"light\""})
+    void replacesOnlyUiThemePreservingCommentsLayoutAndOtherKeys(String old) throws IOException {
+        String header = "\uFEFF# 🔔 настройки\r\nnotifications: {theme: light}\r\n"
+                + "'ui': # интерфейс\r\n    intervalPresets: [1h, 2h]\r\n";
+        Files.writeString(local(), header + "    'theme':  " + old + "  # комментарий");
+
+        LocalIntervalWriter.writeTheme(main(), "oled");
+
+        assertContents(header + "    'theme':  " + old.replace("light", "oled") + "  # комментарий");
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void createsLocalUiSectionWithoutTouchingSharedConfig() throws IOException {
+        Files.writeString(main(), "ui: {theme: light, windowWidth: 900}\n");
+
+        var loaded = LocalIntervalWriter.writeTheme(main(), "gray", () -> ConfigLoader.load(main()));
+
+        assertContents("ui:\n  theme: gray\n");
+        assertEquals("ui: {theme: light, windowWidth: 900}\n", Files.readString(main()));
+        assertEquals("gray", loaded.ui().theme());
+        assertEquals(900, loaded.ui().windowWidth());
+    }
+
+    @Test
+    void insertsThemeInExistingBlockAndFlowUiWithoutChangingNeighborValues() throws IOException {
+        for (String before : List.of("ui:\n    windowWidth: 900 # ширина\n", "ui: {windowWidth: 900} # окно\n",
+                "{ui: {windowWidth: 900}} # корневой объект\n", "ui: # пустой раздел\n")) {
+            Files.writeString(main(), "ui: {windowWidth: 900}\n");
+            Files.writeString(local(), before);
+
+            var loaded = LocalIntervalWriter.writeTheme(main(), "gray", () -> ConfigLoader.load(main()));
+
+            assertEquals("gray", loaded.ui().theme());
+            assertEquals(900, loaded.ui().windowWidth());
+            assertArrayEquals(before.getBytes(StandardCharsets.UTF_8), Files.readString(local())
+                    .replace("    theme: gray\n", "").replace("theme: gray, ", "")
+                    .replace("  theme: gray\n", "").getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void rollsBackThemeOnReloadFailureAndRejectsLegacyJson() throws IOException {
+        String before = "ui: {windowWidth: 900, theme: light} # интерфейс\n";
+        Files.writeString(local(), before);
+
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeTheme(main(), "oled", () -> {
+            assertContents(before.replace("light", "oled"));
+            throw new IOException();
+        }));
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeTheme(main(), "invalid"));
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeTheme(directory.resolve("config.json"), "oled"));
+        assertContents(before);
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void writesTablePreferencesTogetherWithThemeAndOverridesSharedDefaults() throws IOException {
+        String shared = "ui: {hiddenColumns: [source], levelFilter: [senior], windowWidth: 950}\n";
+        Files.writeString(main(), shared);
+
+        LocalIntervalWriter.writeHiddenColumns(main(), List.of("title", "salary", "unknown", " SALARY "));
+        LocalIntervalWriter.writeTheme(main(), "oled");
+        LocalIntervalWriter.writeLevelFilter(main(), List.of("unknown"));
+
+        assertContents("ui:\n  levelFilter: []\n  theme: oled\n  hiddenColumns: [salary]\n");
+        var ui = ConfigLoader.load(main()).ui();
+        assertEquals(List.of("salary"), ui.hiddenColumns());
+        assertEquals(List.of(), ui.levelFilter());
+        assertEquals("oled", ui.theme());
+        assertEquals(950, ui.windowWidth());
+        assertEquals(shared, Files.readString(main()));
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void editsBlockListKeepingBomCrlfAndCommentsWhenGrowingAndClearing() throws IOException {
+        String header = "\uFEFF# 🔔 настройки\r\nui:\r\n  hiddenColumns: # колонки\r\n";
+        String footer = "  windowWidth: 970 # ширина";
+        Files.writeString(main(), "ui: {hiddenColumns: [source]}\n");
+        Files.writeString(local(), header + "    - 'company' # компания\r\n" + footer);
+
+        LocalIntervalWriter.writeHiddenColumns(main(), List.of("salary", "city"));
+        assertContents(header + "    - 'salary' # компания\r\n    - city\r\n" + footer);
+        assertEquals(List.of("salary", "city"), ConfigLoader.load(main()).ui().hiddenColumns());
+
+        LocalIntervalWriter.writeHiddenColumns(main(), List.of("title"));
+        assertContents(header.replace("hiddenColumns:", "hiddenColumns: []") + "     # компания\r\n" + footer);
+        assertEquals(List.of(), ConfigLoader.load(main()).ui().hiddenColumns());
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void editsFlowListKeepingCommentsAndNeighborEntries() throws IOException {
+        Files.writeString(main(), "{}\n");
+        String before = "{ui: {levelFilter: [ # уровни\n  'junior', # первый,\n  senior, # второй\n  ], theme: gray}} # конец\n";
+        Files.writeString(local(), before);
+
+        LocalIntervalWriter.writeLevelFilter(main(), List.of("middle"));
+        assertContents(before.replace("'junior',", "'middle'").replace("senior,", ""));
+        assertEquals(List.of("middle"), ConfigLoader.load(main()).ui().levelFilter());
+
+        LocalIntervalWriter.writeLevelFilter(main(), List.of("lead", "intern"));
+        assertContents(before.replace("'junior',", "'lead', intern").replace("senior,", ""));
+        assertEquals(List.of("lead", "intern"), ConfigLoader.load(main()).ui().levelFilter());
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void preservesCommentImmediatelyAfterRemovedFlowComma() throws IOException {
+        Files.writeString(main(), "{}\n");
+        Files.writeString(local(), "ui: {levelFilter: [junior,# без пробела\n  senior]}\n");
+
+        LocalIntervalWriter.writeLevelFilter(main(), List.of("lead"));
+
+        assertContents("ui: {levelFilter: [lead # без пробела\n  ]}\n");
+        assertEquals(List.of("lead"), ConfigLoader.load(main()).ui().levelFilter());
+    }
+
+    @Test
+    void createsLocalCompanyFilterAndKeepsItWhenWritingOtherPreferences() throws IOException {
+        Files.writeString(main(), "{}\n");
+
+        LocalIntervalWriter.writeCompanyFilter(main(), List.of("  O'Reilly  "));
+        LocalIntervalWriter.writeTheme(main(), "oled");
+
+        assertContents("ui:\n  theme: oled\n  companyFilter: [\"O'Reilly\"]\n");
+        assertEquals(List.of("O'Reilly"), ConfigLoader.load(main()).ui().companyFilter());
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void writesCompanyFilterInFlowYamlWithoutInterpretingNames() throws IOException {
+        String shared = "ui: {companyFilter: [Shared], windowWidth: 970}\n";
+        Files.writeString(main(), shared);
+        String before = "{ui: {companyFilter: [Old, # компания\n  'Other'], theme: gray}, storage: {dataDir: data}} # конец\n";
+        Files.writeString(local(), before);
+        var values = List.of("", "A, B: \"R&D\" # [X] / \\", "Line\nBreak", "Next\u0085Line\u2028Here",
+                "null", "false", "${HOME}", "Компания 🚀");
+
+        LocalIntervalWriter.writeCompanyFilter(main(), values);
+
+        var ui = ConfigLoader.load(main(), name -> "not the company").ui();
+        assertEquals(values, ui.companyFilter());
+        assertEquals("gray", ui.theme());
+        assertEquals(970, ui.windowWidth());
+        assertTrue(Files.readString(local()).contains("companyFilter: [\"\", # компания\n"));
+        assertTrue(Files.readString(local()).endsWith("], theme: gray}, storage: {dataDir: data}} # конец\n"));
+        assertEquals(shared, Files.readString(main()));
+        assertNoTemporaryFiles();
+    }
+
+    @Test
+    void writesAndClearsCompanyFilterInBlockYamlKeepingCommentsAndNestedKeys() throws IOException {
+        Files.writeString(main(), "ui: {companyFilter: [Shared]}\n");
+        String header = "\uFEFF# 🔔 настройки\r\nui:\r\n  companyFilter: # компании\r\n";
+        String footer = "  theme: gray # тема\r\nemailProviders: {ui: {companyFilter: [Nested]}}\r\n";
+        Files.writeString(local(), header + "    - 'Old' # первая\r\n" + footer);
+
+        LocalIntervalWriter.writeCompanyFilter(main(), Arrays.asList("  A: # B ", "A: # B", null, " "));
+        String expected = header + "    - \"A: # B\" # первая\r\n    - \"\"\r\n" + footer;
+        assertContents(expected);
+        assertEquals(List.of("A: # B", ""), ConfigLoader.load(main()).ui().companyFilter());
+
+        LocalIntervalWriter.writeCompanyFilter(main(), List.of());
+        String cleared = header.replace("companyFilter:", "companyFilter: []") + "     # первая\r\n" + footer;
+        assertContents(cleared);
+        assertEquals(List.of(), ConfigLoader.load(main()).ui().companyFilter());
+        assertNoTemporaryFiles();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "ui: {levelFilter: [[junior]], theme: gray}\n",
+            "ui: {levelFilter: [junior], 'levelFilter': [senior]}\n",
+            "ui: {levelFilter: &saved [junior]}\n",
+            "ui:\n  levelFilter: # SYNTHETIC_SECRET\n    - |-\n      junior\n"
+    })
+    void rejectsUnsafeTablePreferencesWithoutChangingFile(String before) throws IOException {
+        Files.writeString(local(), before);
+
+        var error = assertThrows(IOException.class, () -> LocalIntervalWriter.writeLevelFilter(main(), List.of("senior")));
+        assertFalse(error.getMessage().contains("SYNTHETIC_SECRET"));
+        assertNull(error.getCause());
+        assertThrows(IOException.class, () -> LocalIntervalWriter.writeHiddenColumns(local(), List.of("company")));
+        assertThrows(IOException.class,
+                () -> LocalIntervalWriter.writeHiddenColumns(directory.resolve("config.json"), List.of("company")));
+        assertContents(before);
         assertNoTemporaryFiles();
     }
 

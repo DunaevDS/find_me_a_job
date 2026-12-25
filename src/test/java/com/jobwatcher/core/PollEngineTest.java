@@ -188,6 +188,14 @@ class PollEngineTest {
     }
 
     @Test
+    void companiesSourceHasReadableLabelWithoutSiteUrl() {
+        var config = config(List.of(), List.of(new AppConfig.Site("companies", true, null, null, null, 2)));
+        try (var engine = new PollEngine(line -> { })) {
+            assertEquals(Map.of("companies", "Компании (карьерные сайты)"), engine.sourceLabels(config));
+        }
+    }
+
+    @Test
     void pollContinuesAfterSourceErrorAndCountsFailure() throws Exception {
         var logs = new ArrayList<String>();
         var hh = new StubSource();

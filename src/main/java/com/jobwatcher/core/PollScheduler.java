@@ -29,19 +29,21 @@ import java.util.stream.Collectors;
 
 public final class PollScheduler implements AutoCloseable {
     private static final String RUN_ON_START_STATUS = "Обновление при старте: ";
+    private static final String THEME_STATUS = "Тема оформления: ";
     private final Path configPath;
     private final Consumer<State> update;
     private final Consumer<String> log;
     private final PollEngine engine;
     private final ScheduledExecutorService executor = newExecutor();
     private volatile boolean closed;
-    private volatile boolean running;
+    private volatile PollEngine.Cancellation activeCycle;
     // Установка конфига, выбор, override и таймер защищены монитором планировщика.
     private AppConfig config;
     private Selection categories = new Selection(null, null);
     private Selection sources = new Selection(null, null);
     private Selection channels = new Selection(null, null);
     private Duration intervalOverride;
+    private String themeOverride;
     private ScheduledFuture<?> timer;
     private long timerGeneration;
     private Instant nextUpdate;
@@ -78,8 +80,9 @@ public final class PollScheduler implements AutoCloseable {
             boolean missing = Files.notExists(configPath);
             String warning = reload();
             vacancies = PollEngine.store(config).load();
-            if (!missing && config.runOnStart() && reserveRun()) {
-                cycle(false, warning);
+            var cycle = !missing && config.runOnStart() ? reserveRun() : null;
+            if (cycle != null) {
+                cycle(cycle, false, warning);
             } else {
                 scheduleIfIdle();
                 emit(warning != null ? warning : config.categories().isEmpty()
@@ -95,11 +98,17 @@ public final class PollScheduler implements AutoCloseable {
 
     public void refreshNow() {
         if (closed) return;
-        if (!reserveRun()) {
+        var cycle = reserveRun();
+        if (cycle == null) {
             if (!closed) log.accept("Опрос уже выполняется; повторный запуск пропущен");
             return;
         }
-        submit(this::cycle);
+        submit(() -> cycle(cycle, true, null));
+    }
+
+    /** Запрашивает отмену цикла без ожидания. Возвращает false, если отменять уже нечего или началась запись. */
+    public synchronized boolean cancelCurrent() {
+        return !closed && activeCycle != null && activeCycle.cancel();
     }
 
     public void setActiveSelection(Set<String> categories, Set<String> sources) {
@@ -140,7 +149,7 @@ public final class PollScheduler implements AutoCloseable {
             }
             if (Objects.equals(intervalOverride, override)) return;
             intervalOverride = override;
-            duringRun = running;
+            duringRun = activeCycle != null;
             configInterval = config == null ? null : config.interval();
             replan = !duringRun && configInterval != null;
             if (replan) schedule();
@@ -237,6 +246,57 @@ public final class PollScheduler implements AutoCloseable {
 
     private record RunOnStartChange(PendingConfig config, List<StoredVacancy> vacancies) { }
 
+    /** Публикует выбранную тему в State даже при невозможности сохранить её. Опрос не запускается. */
+    public void setTheme(String theme) {
+        submit(() -> applyTheme(theme));
+    }
+
+    private void applyTheme(String theme) {
+        if (closed) return;
+        try {
+            AppConfig.UiSettings.validateTheme(theme);
+        } catch (IllegalArgumentException ex) {
+            String current;
+            synchronized (this) {
+                current = effectiveUiSettings().theme();
+            }
+            logAndEmit(THEME_STATUS + current + " — ожидается light, gray или oled; тема не изменена");
+            return;
+        }
+        synchronized (this) {
+            if (closed) return;
+            themeOverride = theme;
+        }
+
+        if (!ConfigLoader.isYaml(configPath)) {
+            logAndEmit(THEME_STATUS + theme + " — только до перезапуска (конфиг JSON)");
+            return;
+        }
+
+        try {
+            if (Files.notExists(configPath)) throw new IOException("Общий YAML-конфиг не найден");
+            LocalIntervalWriter.writeTheme(configPath, theme, () -> {
+                var loaded = ConfigLoader.load(configPath);
+                if (!theme.equals(loaded.ui().theme())) throw new IOException("Не применилось значение ui.theme");
+                return null;
+            });
+        } catch (LocalIntervalWriter.RollbackException ex) {
+            logAndEmit(THEME_STATUS + theme + " — только до перезапуска; не удалось восстановить config.local.yaml");
+            return;
+        } catch (IOException | RuntimeException ex) {
+            logAndEmit(THEME_STATUS + theme + " — только до перезапуска; не удалось сохранить в config.local.yaml");
+            return;
+        }
+
+        synchronized (this) {
+            if (closed) return;
+            // Проверка записи не должна применять посторонние правки конфига или менять таймер.
+            if (config != null) config = config.withTheme(theme);
+            themeOverride = null;
+        }
+        logAndEmit(THEME_STATUS + theme + " — сохранено в config.local.yaml");
+    }
+
     private void logAndEmit(String message) {
         log.accept(message);
         emit(message);
@@ -254,15 +314,20 @@ public final class PollScheduler implements AutoCloseable {
     }
 
     public void markViewed(Path expectedDataDir, Collection<String> keys) {
-        if (running) return;
+        setViewed(expectedDataDir, keys, true);
+    }
+
+    public void setViewed(Path expectedDataDir, Collection<String> keys, boolean viewed) {
+        if (activeCycle != null) return;
         Set<String> selectedKeys = Set.copyOf(keys);
         if (selectedKeys.isEmpty()) return;
         submit(() -> {
-            if (config == null || running || !config.dataDir().equals(expectedDataDir)) return;
+            if (config == null || activeCycle != null || !config.dataDir().equals(expectedDataDir)) return;
             try {
-                var result = PollEngine.store(config).markViewedWithResult(selectedKeys);
+                var result = PollEngine.store(config).setViewed(selectedKeys, viewed);
                 vacancies = result.vacancies();
-                String status = "Отмечено просмотренными: " + result.markedCount();
+                String status = (viewed ? "Отмечено просмотренными: " : "Отмечено непросмотренными: ")
+                        + result.markedCount();
                 log.accept(status);
                 if (result.csvWarning() != null) log.accept(result.csvWarning());
                 emit(result.csvWarning() == null ? status : status + ". CSV не обновлён");
@@ -273,11 +338,7 @@ public final class PollScheduler implements AutoCloseable {
         });
     }
 
-    private void cycle() {
-        cycle(true, null);
-    }
-
-    private void cycle(boolean reloadBeforePoll, String startupWarning) {
+    private void cycle(PollEngine.Cancellation cancellation, boolean reloadBeforePoll, String startupWarning) {
         synchronized (this) {
             cancelTimer();
             nextUpdate = null;
@@ -285,6 +346,7 @@ public final class PollScheduler implements AutoCloseable {
         String status = "Готово";
         try {
             if (closed) return;
+            cancellation.check();
             Path previousDir = config == null ? null : config.dataDir();
             String warning = reloadBeforePoll ? reload() : startupWarning;
             if (reloadBeforePoll && !config.dataDir().equals(previousDir)) {
@@ -300,6 +362,7 @@ public final class PollScheduler implements AutoCloseable {
                 cycleSources = sources.active();
                 cycleChannels = channels.active();
             }
+            cancellation.check();
             if (cycleCategories.isEmpty() || cycleSources.isEmpty()) {
                 String reason = cycleCategories.isEmpty()
                         ? (cycleSources.isEmpty() ? "категории и источники" : "категории") : "источники";
@@ -310,24 +373,28 @@ public final class PollScheduler implements AutoCloseable {
             }
             emit(warning == null ? "Выполняется опрос…" : warning + " Опрос по сохранённым настройкам…");
             if (closed) return;
-            var result = engine.poll(config, cycleCategories, cycleSources, cycleChannels);
+            var result = engine.poll(config, cycleCategories, cycleSources, cycleChannels, cancellation);
             vacancies = result.saved().vacancies();
             lastUpdate = Instant.now();
             status = result.failed() == 0 ? "Обновлено" : "Обновлено, ошибок запросов: " + result.failed();
             if (result.saved().csvWarning() != null) status += ". CSV не обновлён";
             if (warning != null) status += ". " + warning;
         } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
             status = "Опрос прерван";
         } catch (IOException | RuntimeException ex) {
-            error("Сбой цикла", ex);
+            if (!cancellation.isCancelled()) error("Сбой цикла", ex);
             status = "Ошибка: " + ex.getMessage();
         } finally {
+            State finished;
+            boolean stopped;
             synchronized (this) {
-                running = false;
+                stopped = cancellation.isCancelled();
+                activeCycle = null;
                 scheduleIfIdle();
+                finished = snapshot(stopped ? "Поиск остановлен" : status);
             }
-            emit(status);
+            if (stopped && !closed) log.accept("Поиск остановлен пользователем");
+            if (finished != null) update.accept(finished);
         }
     }
 
@@ -375,14 +442,14 @@ public final class PollScheduler implements AutoCloseable {
     private record PendingConfig(AppConfig config, Map<String, String> categories, Map<String, String> sources,
                                  Map<String, String> channels, List<String> warnings) { }
 
-    private synchronized boolean reserveRun() {
-        if (closed || running) return false;
-        running = true;
-        return true;
+    private synchronized PollEngine.Cancellation reserveRun() {
+        if (closed || activeCycle != null) return null;
+        activeCycle = new PollEngine.Cancellation();
+        return activeCycle;
     }
 
     private synchronized void scheduleIfIdle() {
-        if (!closed && !running && config != null) schedule();
+        if (!closed && activeCycle == null && config != null) schedule();
     }
 
     private void schedule() {
@@ -391,10 +458,12 @@ public final class PollScheduler implements AutoCloseable {
         Duration delay = effectiveInterval();
         nextUpdate = Instant.now().plus(delay);
         timer = executor.schedule(() -> {
+            PollEngine.Cancellation cycle;
             synchronized (this) {
-                if (generation != timerGeneration || !reserveRun()) return;
+                if (generation != timerGeneration) return;
+                cycle = reserveRun();
             }
-            cycle();
+            if (cycle != null) cycle(cycle, true, null);
         }, Math.max(1, delay.toMillis()), TimeUnit.MILLISECONDS);
     }
 
@@ -408,6 +477,11 @@ public final class PollScheduler implements AutoCloseable {
         return intervalOverride == null ? config.interval() : intervalOverride;
     }
 
+    private AppConfig.UiSettings effectiveUiSettings() {
+        var ui = config == null ? AppConfig.UiSettings.defaults() : config.ui();
+        return themeOverride == null ? ui : ui.withTheme(themeOverride);
+    }
+
     private void submit(Runnable task) {
         if (closed) return;
         try { executor.execute(task); }
@@ -415,15 +489,20 @@ public final class PollScheduler implements AutoCloseable {
     }
 
     private void emit(String status) {
-        this.status = status;
         State state;
         synchronized (this) {
-            if (closed || config == null) return;
-            state = new State(effectiveInterval(), lastUpdate, nextUpdate, config.dataDir(), vacancies, status,
-                    running, categories.labels(), categories.active(), sources.labels(), sources.active(), intervalOverride,
-                    config.ui(), channels.labels(), channels.active(), config.runOnStart());
+            state = snapshot(status);
         }
-        update.accept(state);
+        if (state != null) update.accept(state);
+    }
+
+    private State snapshot(String status) {
+        this.status = status;
+        if (closed || config == null) return null;
+        return new State(effectiveInterval(), lastUpdate, nextUpdate, config.dataDir(), vacancies, status,
+                activeCycle != null, categories.labels(), categories.active(), sources.labels(), sources.active(),
+                intervalOverride, effectiveUiSettings(), channels.labels(), channels.active(), config.runOnStart(),
+                config.levelWords());
     }
 
     private void error(String context, Exception ex) { log.accept(context + ": " + ex); }
@@ -451,7 +530,7 @@ public final class PollScheduler implements AutoCloseable {
                         Map<String, String> categoryLabels, Set<String> activeCategoryIds,
                         Map<String, String> sourceLabels, Set<String> activeSourceIds, Duration intervalOverride,
                         AppConfig.UiSettings uiSettings, Map<String, String> channelLabels,
-                        Set<String> activeChannelIds, boolean runOnStart) { }
+                         Set<String> activeChannelIds, boolean runOnStart, List<String> levelWords) { }
 
     private record Selection(Map<String, String> labels, Set<String> active) {
         Selection select(Set<String> requested) {

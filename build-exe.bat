@@ -18,6 +18,7 @@ if not exist "target\jpackage-input" mkdir "target\jpackage-input"
 copy /y "target\job-watcher-1.0.0.jar" "target\jpackage-input\" >nul || exit /b 1
 "%JAVA_HOME%\bin\jpackage.exe" --type app-image --input "target\jpackage-input" --dest "dist" --name JobWatcher --app-version 1.0.0 --main-jar job-watcher-1.0.0.jar --main-class com.jobwatcher.Main --add-modules java.se,jdk.crypto.ec,jdk.unsupported || exit /b 1
 copy /y "config.yaml" "dist\JobWatcher\app\config.yaml" >nul || exit /b 1
+copy /y "companies.yaml" "dist\JobWatcher\app\companies.yaml" >nul || exit /b 1
 if exist "config.local.yaml" (
     copy /y "config.local.yaml" "dist\JobWatcher\app\config.local.yaml" >nul || exit /b 1
     echo Personal config copied. Do not distribute this image with secrets.

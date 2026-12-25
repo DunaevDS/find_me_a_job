@@ -1,6 +1,7 @@
 package com.jobwatcher.ui;
 
 import com.jobwatcher.config.AppConfig.UiSettings;
+import com.jobwatcher.config.TablePreferences;
 import com.jobwatcher.core.PollScheduler;
 import com.jobwatcher.model.StoredVacancy;
 
@@ -18,17 +19,23 @@ import javafx.scene.Node;
 import javafx.scene.Parent;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.CheckMenuItem;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
+import javafx.scene.control.Menu;
 import javafx.scene.control.MenuButton;
 import javafx.scene.control.MenuItem;
+import javafx.scene.control.RadioMenuItem;
 import javafx.scene.control.SelectionMode;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
@@ -37,7 +44,9 @@ import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.FlowPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
+import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.util.StringConverter;
 
@@ -65,22 +74,32 @@ import java.util.function.Function;
 public final class MainView implements AutoCloseable {
     private static final String NO_CATEGORIES = "Нет категорий";
     private static final String RUN_ON_START_STATUS_PREFIX = "Обновление при старте";
+    private static final String MARK_VIEWED = "Отметить просмотренными";
+    private static final String MARK_UNVIEWED = "Отметить непросмотренными";
+    private static final double COMPACT_FILTER_BAR_WIDTH = 760;
     private static final DateTimeFormatter DATE_TIME = DateTimeFormatter
             .ofPattern("dd.MM.yyyy HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final Path configPath;
     private final Consumer<String> openUrl;
     private final Parent root;
+    private final ThemePreferences themePreferences;
     private final ObservableList<StoredVacancy> rows = FXCollections.observableArrayList();
     private final FilteredList<StoredVacancy> filteredRows = new FilteredList<>(rows, row -> false);
     private final SortedList<StoredVacancy> sortedRows = new SortedList<>(filteredRows);
     private final TableView<StoredVacancy> table = new TableView<>(sortedRows);
     private final TextArea log = new TextArea();
-    private final Button refresh = new Button("Обновить список");
+    private final Button refresh = new Button();
+    private final Tooltip refreshTooltip = new Tooltip();
     private final MenuItem openConfig = new MenuItem("Открыть конфиг");
     private final MenuItem openData = new MenuItem("Открыть папку data");
-    private final MenuButton menu = new MenuButton("☰", null, openConfig, openData);
-    private final Button markViewed = new Button("Отметить просмотренными");
+    private final ToggleGroup themes = new ToggleGroup();
+    private final Map<String, RadioMenuItem> themeItems = Map.of(
+            "light", themeItem("Светлая"), "gray", themeItem("Серая"), "oled", themeItem("Тёмная (OLED)"));
+    private final Menu themeMenu = new Menu("Тема", null,
+            themeItems.get("light"), themeItems.get("gray"), themeItems.get("oled"));
+    private final MenuButton menu = new MenuButton("☰", null, openConfig, openData, new SeparatorMenuItem(), themeMenu);
+    private final Button markSelection = new Button(MARK_VIEWED);
     private final CheckBox onlyNew = new CheckBox("Только новые");
     private final CheckBox runOnStart = new CheckBox("Обновлять при старте");
     private final CheckMenuButton categoryBox = new CheckMenuButton("Нет категорий");
@@ -89,6 +108,7 @@ public final class MainView implements AutoCloseable {
     private final ComboBox<String> intervalBox = new ComboBox<>();
     private final Tooltip categoryTooltip = new Tooltip();
     private final Label status = new Label("Статус: ожидание");
+    private final Label emptyState = new Label("Вакансий пока нет");
     private final Label counts = new Label("Всего: 0 | Новые: 0 | Показано: 0");
     private final Label interval = new Label("Интервал: —");
     private final Label lastUpdate = new Label("Последнее обновление: —");
@@ -105,6 +125,11 @@ public final class MainView implements AutoCloseable {
     private Path dataDir;
     private UiSettings uiSettings = UiSettings.defaults();
     private Map<String, String> categoryLabels = Map.of();
+    private Set<String> hiddenColumns = Set.of();
+    private List<String> levelCatalog = UiLogic.levelCatalog(List.of());
+    private Set<String> levelFilter = Set.of();
+    private Set<String> companyFilter = Set.of();
+    private String currentTheme;
     private boolean running;
     private volatile boolean closed;
     private boolean initialized;
@@ -112,6 +137,10 @@ public final class MainView implements AutoCloseable {
     private boolean runOnStartFromState;
     private boolean runOnStartPending;
     private long runOnStartRequestAfter;
+    private boolean themeOverridden;
+    private boolean hiddenColumnsOverridden;
+    private boolean levelFilterOverridden;
+    private boolean companyFilterOverridden;
     private boolean windowCentered;
     private boolean intervalEnterPressed;
     private String intervalEditorBaseline = "";
@@ -120,9 +149,12 @@ public final class MainView implements AutoCloseable {
     public MainView(Path configPath, Consumer<String> openUrl) {
         this.configPath = Objects.requireNonNull(configPath).toAbsolutePath();
         this.openUrl = Objects.requireNonNull(openUrl);
+        themePreferences = new ThemePreferences(this.configPath,
+                message -> appendLog(formatDate(Instant.now()) + " " + message));
         configureTable();
         configureActions();
         root = createContent();
+        showTheme(uiSettings.theme());
         updatePathActions();
         updateButtons();
     }
@@ -136,7 +168,7 @@ public final class MainView implements AutoCloseable {
         onFx(() -> {
             if (closed) return;
             this.window = window;
-            applyWindowSize();
+            applyWindowSize(true, true);
         });
     }
 
@@ -169,32 +201,84 @@ public final class MainView implements AutoCloseable {
     public void close() {
         closed = true;
         desktopExecutor.shutdownNow();
+        themePreferences.close();
     }
 
     private Parent createContent() {
-        FlowPane actions = flow(refresh, markViewed,
-                labeled("Автообновление:", intervalBox), labeled("Уведомления:", channelBox));
+        refresh.getStyleClass().add("primary-action");
+        menu.getStyleClass().add("menu-trigger");
+        for (Region control : List.of(refresh, markSelection, menu, onlyNew, runOnStart, intervalBox)) {
+            control.setMinWidth(Region.USE_PREF_SIZE);
+        }
+        FlowPane actions = flow(refresh, markSelection);
         HBox actionBar = new HBox(8, actions, menu);
         actionBar.setAlignment(Pos.TOP_RIGHT);
         HBox.setHgrow(actions, Priority.ALWAYS);
         HBox categories = labeled("Категории:", categoryBox);
         // Подсказка остаётся доступной над группой, когда меню отключено.
         Tooltip.install(categories, categoryTooltip);
-        HBox flags = new HBox(8, onlyNew, runOnStart);
-        flags.setAlignment(Pos.CENTER_LEFT);
-        FlowPane filters = flow(labeled("Источники:", sourceBox), categories, flags);
+        FlowPane controls = flow(labeled("Источники:", sourceBox), categories,
+                labeled("Автоопрос:", intervalBox), labeled("Каналы:", channelBox));
+        HBox checkboxes = new HBox(8, onlyNew, runOnStart);
+        checkboxes.setAlignment(Pos.TOP_RIGHT);
+        checkboxes.setMaxWidth(Region.USE_PREF_SIZE);
+        BorderPane.setAlignment(checkboxes, Pos.TOP_RIGHT);
+        BorderPane filterBar = new BorderPane(controls, null, checkboxes, null, null);
+        BorderPane.setMargin(checkboxes, new Insets(0, 0, 0, 8));
+        filterBar.widthProperty().addListener((property, previous, width) -> {
+            if (width.doubleValue() < COMPACT_FILTER_BAR_WIDTH && filterBar.getBottom() == null) {
+                filterBar.setRight(null);
+                BorderPane.setMargin(checkboxes, new Insets(4, 0, 0, 0));
+                filterBar.setBottom(checkboxes);
+            } else if (width.doubleValue() >= COMPACT_FILTER_BAR_WIDTH && filterBar.getRight() == null) {
+                filterBar.setBottom(null);
+                BorderPane.setMargin(checkboxes, new Insets(0, 0, 0, 8));
+                filterBar.setRight(checkboxes);
+            }
+        });
+        // На узком окне фильтры переносятся целиком, длинные подписи не растягивают панель.
+        var pickerWidth = controls.widthProperty().multiply(0.3).map(width ->
+                Math.clamp(width.doubleValue(), 156, 220));
+        for (CheckMenuButton picker : List.of(sourceBox, categoryBox, channelBox)) {
+            picker.setMinWidth(136);
+            picker.prefWidthProperty().bind(pickerWidth);
+            picker.maxWidthProperty().bind(pickerWidth);
+        }
+        for (CheckMenuButton picker : List.of(sourceBox, channelBox)) {
+            var summary = new Tooltip();
+            summary.textProperty().bind(picker.textProperty());
+            picker.setTooltip(summary);
+        }
+        intervalBox.setPrefWidth(128);
+        VBox toolbar = new VBox(6, actionBar, filterBar);
+        toolbar.getStyleClass().add("app-toolbar");
         FlowPane information = flow(counts, interval, lastUpdate, nextUpdate);
+        information.getStyleClass().add("info-bar");
+
+        table.getStyleClass().add("vacancy-table");
+        emptyState.getStyleClass().add("empty-state");
+        emptyState.setWrapText(true);
+        table.setPlaceholder(emptyState);
 
         log.setEditable(false);
         log.setPrefRowCount(8);
-        VBox journal = new VBox(4, new Label("Журнал"), log);
+        log.getStyleClass().add("journal-area");
+        Label journalTitle = new Label("Журнал");
+        journalTitle.getStyleClass().add("section-label");
+        journalTitle.setLabelFor(log);
+        VBox journal = new VBox(4, journalTitle, log);
         journal.setMinHeight(0);
         VBox.setVgrow(log, Priority.ALWAYS);
         SplitPane split = new SplitPane(table, journal);
         split.setOrientation(Orientation.VERTICAL);
         split.setDividerPositions(0.78);
 
-        BorderPane content = new BorderPane(split, new VBox(6, actionBar, filters, information), null, status, null);
+        status.getStyleClass().add("status-message");
+        status.setWrapText(true);
+        HBox statusBar = new HBox(status);
+        statusBar.getStyleClass().add("status-bar");
+        BorderPane content = new BorderPane(split, new VBox(6, toolbar, information), null, statusBar, null);
+        content.getStyleClass().add("app-shell");
         content.setPadding(new Insets(8));
         BorderPane.setMargin(split, new Insets(8, 0, 8, 0));
         return content;
@@ -203,26 +287,54 @@ public final class MainView implements AutoCloseable {
     private static FlowPane flow(Node... items) {
         FlowPane pane = new FlowPane(8, 4, items);
         pane.setAlignment(Pos.CENTER_LEFT);
+        pane.setMinWidth(0);
         return pane;
     }
 
     private static HBox labeled(String text, Node control) {
         Label label = new Label(text);
+        label.setMinWidth(Region.USE_PREF_SIZE);
         label.setLabelFor(control);
         HBox group = new HBox(4, label, control);
         group.setAlignment(Pos.CENTER_LEFT);
         return group;
     }
 
+    private RadioMenuItem themeItem(String label) {
+        RadioMenuItem item = new RadioMenuItem(label);
+        item.setToggleGroup(themes);
+        return item;
+    }
+
+    private void showTheme(String value) {
+        currentTheme = value;
+        themes.selectToggle(themeItems.get(value));
+        ThemeSupport.apply(root, value);
+    }
+
     private void configureActions() {
-        refresh.setTooltip(new Tooltip("Перечитать конфиг и выполнить внеочередной опрос выбранных источников и категорий"));
-        refresh.setOnAction(event -> runSchedulerAction("Не удалось обновить вакансии", PollScheduler::refreshNow));
-        menu.setAccessibleText("Меню файлов");
+        refresh.setTooltip(refreshTooltip);
+        refresh.setOnAction(event -> {
+            var action = UiLogic.pollButton(running, scheduler != null);
+            if (!action.enabled()) return;
+            if (action.cancel()) {
+                runSchedulerAction("Не удалось отменить опрос вакансий", PollScheduler::cancelCurrent);
+            } else {
+                runSchedulerAction("Не удалось обновить вакансии", PollScheduler::refreshNow);
+            }
+        });
+        menu.setAccessibleText("Меню приложения");
+        menu.setTooltip(new Tooltip("Меню"));
         menu.setOnShowing(event -> updatePathActions());
         openConfig.setOnAction(event -> openPath("notepad.exe", configPath, "Не удалось открыть конфиг"));
         openData.setOnAction(event -> openPath("explorer.exe", dataDir, "Не удалось открыть папку data"));
-        markViewed.setOnAction(event -> runSchedulerAction("Не удалось отметить вакансии",
-                current -> current.markViewed(dataDir, UiLogic.selectedNewKeys(table.getSelectionModel().getSelectedItems()))));
+        themeItems.forEach((value, item) -> item.setOnAction(event -> applyTheme(value)));
+        markSelection.setOnAction(event -> {
+            var action = UiLogic.markAction(table.getSelectionModel().getSelectedItems());
+            if (dataDir == null || running || action.keys().isEmpty()) return;
+            runSchedulerAction("Не удалось отметить вакансии",
+                    current -> current.setViewed(dataDir, action.keys(), action.viewed()));
+        });
 
         Tooltip.install(sourceBox, new Tooltip("Показывать и опрашивать только отмеченные источники"));
         Tooltip.install(channelBox, new Tooltip("Отправлять уведомления только через отмеченные каналы"));
@@ -262,22 +374,32 @@ public final class MainView implements AutoCloseable {
     }
 
     private void configureTable() {
-        TableColumn<StoredVacancy, Boolean> newColumn = column("Новое", 60, StoredVacancy::isNew);
+        TableColumn<StoredVacancy, Boolean> newColumn = column("new", "Новое", 74, StoredVacancy::isNew);
+        newColumn.setStyle("-fx-alignment: CENTER;");
         newColumn.setCellFactory(ignored -> textCell(value -> Boolean.TRUE.equals(value) ? "✓" : ""));
-        TableColumn<StoredVacancy, Instant> dateColumn = column("Дата", 155, row -> row.vacancy().publishedAt());
+        TableColumn<StoredVacancy, Instant> dateColumn = column("date", "Дата", 155, row -> row.vacancy().publishedAt());
         dateColumn.setComparator(UiLogic.dateComparator());
         dateColumn.setCellFactory(ignored -> textCell(MainView::formatDate));
         table.getColumns().setAll(List.of(
                 newColumn,
-                column("Источник", 90, row -> row.vacancy().source()),
-                column("Категория", 110, row -> UiLogic.categoryLabel(row.vacancy().category(), categoryLabels)),
-                column("Название", 235, row -> row.vacancy().title()),
-                column("Компания", 145, row -> row.vacancy().company()),
-                column("Зарплата", 128, row -> row.vacancy().salary()),
-                column("Город", 120, row -> row.vacancy().city()),
+                column("source", "Источник", 90, row -> row.vacancy().source()),
+                column("category", "Категория", 124, row -> UiLogic.categoryLabel(row.vacancy().category(), categoryLabels)),
+                titleColumn(),
+                column("company", "Компания", 145, row -> row.vacancy().company()),
+                column("salary", "Зарплата", 130, row -> row.vacancy().salary()),
+                column("city", "Город", 120, row -> row.vacancy().city()),
                 dateColumn,
-                column("Запрос", 175, row -> row.vacancy().query()),
-                column("Уровень", 88, row -> row.vacancy().level())));
+                column("query", "Запрос", 175, row -> row.vacancy().query()),
+                column("level", "Уровень", 92, row -> row.vacancy().level())));
+        table.getColumns().forEach(column -> {
+            ContextMenu headerMenu = new ContextMenu();
+            // JavaFX не вызывает onShowing для изначально пустого ContextMenu.
+            rebuildHeaderMenu(headerMenu, column);
+            headerMenu.setOnShowing(event -> rebuildHeaderMenu(headerMenu, column));
+            column.setContextMenu(headerMenu);
+        });
+        table.setColumnResizePolicy(TableView.UNCONSTRAINED_RESIZE_POLICY);
+        table.widthProperty().addListener((observable, old, width) -> growTitleColumn());
         sortedRows.comparatorProperty().bind(table.comparatorProperty());
         newColumn.setSortType(TableColumn.SortType.DESCENDING);
         dateColumn.setSortType(TableColumn.SortType.DESCENDING);
@@ -313,11 +435,148 @@ public final class MainView implements AutoCloseable {
         });
     }
 
-    private static <T> TableColumn<StoredVacancy, T> column(String title, double width, Function<StoredVacancy, T> value) {
+    private static <T> TableColumn<StoredVacancy, T> column(String id, String title, double width,
+                                                            Function<StoredVacancy, T> value) {
         TableColumn<StoredVacancy, T> column = new TableColumn<>(title);
+        column.setId(id);
+        column.setMinWidth(width);
         column.setPrefWidth(width);
         column.setCellValueFactory(cell -> new ReadOnlyObjectWrapper<>(value.apply(cell.getValue())));
         return column;
+    }
+
+    private TableColumn<StoredVacancy, String> titleColumn() {
+        var title = column(TablePreferences.TITLE, "Название", 180, row -> row.vacancy().title());
+        title.setPrefWidth(235);
+        return title;
+    }
+
+    private void growTitleColumn() {
+        var columns = table.getVisibleLeafColumns();
+        var title = columns.stream().filter(column -> TablePreferences.TITLE.equals(column.getId())).findFirst().orElse(null);
+        if (title == null) return;
+        double others = columns.stream().filter(column -> column != title).mapToDouble(TableColumn::getWidth).sum();
+        title.setPrefWidth(Math.max(title.getMinWidth(), table.getWidth() - others - 24));
+    }
+
+    private void rebuildHeaderMenu(ContextMenu menu, TableColumn<StoredVacancy, ?> clickedColumn) {
+        MenuItem hide = new MenuItem("Скрыть колонку «" + clickedColumn.getText() + "»");
+        hide.setDisable(TablePreferences.TITLE.equals(clickedColumn.getId()));
+        hide.setOnAction(event -> setColumnHidden(clickedColumn.getId(), true));
+        Menu columns = new Menu("Колонки");
+        for (var column : table.getColumns()) {
+            CheckMenuItem item = new CheckMenuItem(column.getText());
+            item.setSelected(column.isVisible());
+            item.setDisable(TablePreferences.TITLE.equals(column.getId()));
+            item.setOnAction(event -> setColumnHidden(column.getId(), !item.isSelected()));
+            columns.getItems().add(item);
+        }
+        MenuItem companies = new MenuItem("Фильтр по компании…");
+        companies.setOnAction(event -> showCompanyFilter());
+        menu.getItems().setAll(hide, new SeparatorMenuItem(), columns, createLevelMenu(), companies);
+        if (!companyFilter.isEmpty()) {
+            MenuItem resetCompanies = new MenuItem("Сбросить фильтр по компании");
+            resetCompanies.setOnAction(event -> setCompanyFilter(Set.of()));
+            menu.getItems().add(resetCompanies);
+        }
+    }
+
+    private void showCompanyFilter() {
+        if (closed || root.getScene() == null) return;
+        var owner = root.getScene().getWindow();
+        if (owner == null || !owner.isShowing()) return;
+        CompanyFilterDialog.show(owner, currentTheme, UiLogic.companyNames(rows), companyFilter, this::setCompanyFilter);
+    }
+
+    private Menu createLevelMenu() {
+        Menu levels = new Menu("Фильтр");
+        MenuItem reset = new MenuItem("Сбросить фильтр");
+        reset.setDisable(levelFilter.isEmpty());
+        reset.setOnAction(event -> setLevelFilter(Set.of()));
+        levels.getItems().addAll(reset, new SeparatorMenuItem());
+        for (String id : levelCatalog) {
+            CheckMenuItem item = new CheckMenuItem(levelLabel(id));
+            item.setSelected(levelFilter.contains(id));
+            item.setOnAction(event -> {
+                Set<String> next = new HashSet<>(levelFilter);
+                if (item.isSelected()) next.add(id);
+                else next.remove(id);
+                setLevelFilter(next);
+            });
+            levels.getItems().add(item);
+        }
+        return levels;
+    }
+
+    private static String levelLabel(String id) {
+        return switch (id) {
+            case "junior" -> "Junior";
+            case "middle" -> "Middle";
+            case "senior" -> "Senior";
+            case "lead" -> "Lead";
+            case "intern" -> "Intern";
+            case TablePreferences.UNGRADED -> "Без уровня";
+            default -> id;
+        };
+    }
+
+    private void setColumnHidden(String id, boolean hidden) {
+        if (closed || TablePreferences.TITLE.equals(id)) return;
+        Set<String> next = new HashSet<>(hiddenColumns);
+        if (!(hidden ? next.add(id) : next.remove(id))) return;
+        List<String> normalized = TablePreferences.normalizeHidden(
+                TablePreferences.COLUMN_IDS.stream().filter(next::contains).toList());
+        Selection selection = captureSelection();
+        applyingSnapshot = true;
+        try {
+            applyColumnVisibility(Set.copyOf(normalized));
+            restoreSelection(selection);
+        } finally {
+            applyingSnapshot = false;
+            updateButtons();
+        }
+        hiddenColumnsOverridden = true;
+        themePreferences.saveHiddenColumns(normalized);
+    }
+
+    private boolean applyColumnVisibility(Set<String> hidden) {
+        if (hiddenColumns.equals(hidden)) return false;
+        hiddenColumns = hidden;
+        table.getColumns().forEach(column -> column.setVisible(!hiddenColumns.contains(column.getId())));
+        // JavaFX не удаляет скрытые колонки из порядка сортировки автоматически.
+        table.getSortOrder().removeIf(column -> hiddenColumns.contains(column.getId()));
+        growTitleColumn();
+        return true;
+    }
+
+    private List<String> availableLevelChoices(Set<String> selected) {
+        return levelCatalog.stream().filter(selected::contains).toList();
+    }
+
+    private void setLevelFilter(Set<String> selected) {
+        if (closed) return;
+        List<String> normalized = availableLevelChoices(selected);
+        Set<String> next = Set.copyOf(normalized);
+        if (next.equals(levelFilter)) return;
+        levelFilter = next;
+        levelFilterOverridden = true;
+        applyFilters();
+        appendLog(formatDate(Instant.now()) + " " + (normalized.isEmpty()
+                ? "Фильтр по уровню сброшен" : "Фильтр по уровню: " + String.join(", ", normalized)));
+        themePreferences.saveLevelFilter(normalized);
+    }
+
+    private void setCompanyFilter(Set<String> selected) {
+        if (closed) return;
+        List<String> normalized = TablePreferences.normalizeCompanies(selected);
+        Set<String> next = Set.copyOf(normalized);
+        if (next.equals(companyFilter)) return;
+        companyFilter = next;
+        companyFilterOverridden = true;
+        applyFilters();
+        appendLog(formatDate(Instant.now()) + " " + (next.isEmpty()
+                ? "Фильтр по компаниям сброшен" : "Фильтр по компаниям: выбрано " + next.size()));
+        themePreferences.saveCompanyFilter(normalized);
     }
 
     private static <T> TableCell<StoredVacancy, T> textCell(Function<T, String> format) {
@@ -346,6 +605,21 @@ public final class MainView implements AutoCloseable {
                 runOnStartPending = false;
                 runOnStart.setSelected(runOnStartFromState);
             }
+            if (!themeOverridden && !Objects.equals(currentTheme, state.uiSettings().theme())) {
+                showTheme(state.uiSettings().theme());
+            }
+            // Локальный выбор не отменяется устаревшим снимком планировщика.
+            boolean columnsChanged = !hiddenColumnsOverridden && applyColumnVisibility(
+                    Set.copyOf(TablePreferences.normalizeHidden(state.uiSettings().hiddenColumns())));
+            Set<String> previousLevels = levelFilter;
+            levelCatalog = UiLogic.levelCatalog(state.levelWords());
+            Set<String> requestedLevels = levelFilterOverridden ? levelFilter
+                    : Set.copyOf(TablePreferences.normalizeLevels(state.uiSettings().levelFilter()));
+            levelFilter = Set.copyOf(availableLevelChoices(requestedLevels));
+            Set<String> previousCompanies = companyFilter;
+            if (!companyFilterOverridden) {
+                companyFilter = Set.copyOf(TablePreferences.normalizeCompanies(state.uiSettings().companyFilter()));
+            }
 
             Set<String> previousCategories = categoryBox.getSelectedIds();
             Set<String> previousSources = sourceBox.getSelectedIds();
@@ -359,7 +633,8 @@ public final class MainView implements AutoCloseable {
                 channelBox.setSelectedIds(state.activeChannelIds());
             }
             boolean filterChanged = !initialized || !previousCategories.equals(categoryBox.getSelectedIds())
-                    || !previousSources.equals(sourceBox.getSelectedIds());
+                    || !previousSources.equals(sourceBox.getSelectedIds()) || !previousLevels.equals(levelFilter)
+                    || !previousCompanies.equals(companyFilter);
             boolean rowsChanged = !rows.equals(vacancies);
             boolean labelsChanged = !categoryLabels.equals(state.categoryLabels());
             if (labelsChanged) categoryLabels = Map.copyOf(state.categoryLabels());
@@ -370,7 +645,7 @@ public final class MainView implements AutoCloseable {
                 if (labelsChanged) table.refresh();
             }
             if (rowsChanged) newCount = vacancies.stream().filter(StoredVacancy::isNew).count();
-            if (rowsChanged || labelsChanged || filterChanged || dataDirChanged) restoreSelection(selected);
+            if (rowsChanged || labelsChanged || filterChanged || columnsChanged || dataDirChanged) restoreSelection(selected);
 
             applyUiSettings(state.uiSettings(), state.interval());
             status.setText("Статус: " + schedulerStatus + (state.categoryLabels().isEmpty()
@@ -390,16 +665,22 @@ public final class MainView implements AutoCloseable {
         uiSettings = settings;
         updateIntervalEditor(settings.intervalPresets(), UiLogic.intervalEditText(effectiveInterval));
         if (previous.logMaxLines() != settings.logMaxLines()) trimLog();
-        boolean resize = !initialized || previous.windowWidth() != settings.windowWidth()
-                || previous.windowHeight() != settings.windowHeight();
+        boolean resizeWidth = !initialized || previous.windowWidth() != settings.windowWidth();
+        boolean resizeHeight = !initialized || previous.windowHeight() != settings.windowHeight();
         initialized = true;
-        if (resize) applyWindowSize();
+        if (resizeWidth || resizeHeight) applyWindowSize(resizeWidth, resizeHeight);
     }
 
-    private void applyWindowSize() {
+    private void applyWindowSize(boolean resizeWidth, boolean resizeHeight) {
         if (window == null) return;
-        window.setWidth(uiSettings.windowWidth());
-        window.setHeight(uiSettings.windowHeight());
+        // VisualBounds уже задан в логических координатах JavaFX; не делим размеры на DPI повторно.
+        var bounds = Screen.getPrimary().getVisualBounds();
+        double maximumWidth = bounds.getWidth() * 0.9;
+        double maximumHeight = bounds.getHeight() * 0.9;
+        window.setMinWidth(Math.min(980, maximumWidth));
+        window.setMinHeight(Math.min(620, maximumHeight));
+        if (resizeWidth) window.setWidth(Math.max(window.getMinWidth(), Math.min(uiSettings.windowWidth(), maximumWidth)));
+        if (resizeHeight) window.setHeight(Math.max(window.getMinHeight(), Math.min(uiSettings.windowHeight(), maximumHeight)));
         if (initialized && !windowCentered) {
             window.centerOnScreen();
             windowCentered = true;
@@ -445,6 +726,13 @@ public final class MainView implements AutoCloseable {
         }
     }
 
+    private void applyTheme(String requested) {
+        if (closed) return;
+        themeOverridden = true;
+        showTheme(requested);
+        themePreferences.save(requested);
+    }
+
     private void applyPollSelection() {
         if (applyingSnapshot || closed) return;
         applyFilters();
@@ -476,7 +764,9 @@ public final class MainView implements AutoCloseable {
         boolean newOnly = onlyNew.isSelected();
         Set<String> categories = Set.copyOf(categoryBox.getSelectedIds());
         Set<String> sources = Set.copyOf(sourceBox.getSelectedIds());
-        filteredRows.setPredicate(row -> UiLogic.matches(row, newOnly, categories, sources));
+        Set<String> levels = levelFilter;
+        Set<String> companies = companyFilter;
+        filteredRows.setPredicate(row -> UiLogic.matches(row, newOnly, categories, sources, levels, companies));
     }
 
     private Selection captureSelection() {
@@ -561,6 +851,7 @@ public final class MainView implements AutoCloseable {
 
     private void updateCounts() {
         counts.setText("Всего: " + rows.size() + " | Новые: " + newCount + " | Показано: " + sortedRows.size());
+        emptyState.setText(rows.isEmpty() ? "Вакансий пока нет" : "Нет вакансий по выбранным фильтрам");
     }
 
     private void updatePathActions() {
@@ -569,14 +860,18 @@ public final class MainView implements AutoCloseable {
     }
 
     private void updateButtons() {
-        refresh.setDisable(scheduler == null || running);
-        markViewed.setDisable(scheduler == null || dataDir == null || running
-                || table.getSelectionModel().getSelectedItems().stream().noneMatch(StoredVacancy::isNew));
+        var poll = UiLogic.pollButton(running, scheduler != null);
+        refresh.setText(poll.label());
+        refreshTooltip.setText(poll.tooltip());
+        refresh.setDisable(!poll.enabled());
+        var action = UiLogic.markAction(table.getSelectionModel().getSelectedItems());
+        markSelection.setText(action.viewed() ? MARK_VIEWED : MARK_UNVIEWED);
+        markSelection.setDisable(scheduler == null || dataDir == null || running || action.keys().isEmpty());
         runOnStart.setDisable(scheduler == null || !initialized || runOnStartPending);
         boolean categoriesEmpty = categoryBox.getItems().isEmpty();
         categoryBox.setDisable(scheduler == null || !initialized || categoriesEmpty);
         categoryTooltip.setText(categoriesEmpty ? NO_CATEGORIES + " — добавьте categories в config.local.yaml"
-                : "Показывать и опрашивать только отмеченные категории");
+                : "Показывать и опрашивать только отмеченные категории: " + categoryBox.getText());
         sourceBox.setDisable(scheduler == null || !initialized || sourceBox.getItems().isEmpty());
         channelBox.setDisable(scheduler == null || !initialized || channelBox.getItems().isEmpty());
         intervalBox.setDisable(scheduler == null || !initialized);

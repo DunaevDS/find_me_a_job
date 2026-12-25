@@ -10,6 +10,7 @@ import com.jobwatcher.source.HabrSource;
 import com.jobwatcher.source.HhSource;
 import com.jobwatcher.source.HireHiSource;
 import com.jobwatcher.source.LinkedinSource;
+import com.jobwatcher.source.CompaniesSource;
 import com.jobwatcher.source.SuperjobSource;
 import com.jobwatcher.source.TrudvsemSource;
 import com.jobwatcher.source.VacancySource;
@@ -78,7 +79,8 @@ public final class PollEngine implements AutoCloseable {
                 Map.entry("superjob", new SuperjobSource(client, log, settings)), Map.entry("gorodrabot", new GorodrabotSource(client, log, settings)),
                 Map.entry("hirehi", new HireHiSource(client, log, settings)), Map.entry("dreamjob", new DreamjobSource(client, log, settings)),
                 Map.entry("workaem", new WorkaemSource(client, log, settings)), Map.entry("vacario", new VacarioSource(client, log, settings)),
-                Map.entry("linkedin", new LinkedinSource(guestClient, log, settings)));
+                Map.entry("linkedin", new LinkedinSource(guestClient, log, settings)),
+                Map.entry("companies", new CompaniesSource(client, log, settings)));
         httpSettings = settings;
         return sources;
     }
@@ -98,23 +100,29 @@ public final class PollEngine implements AutoCloseable {
 
     public Result poll(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds,
                        Collection<String> activeChannelIds) throws IOException, InterruptedException {
+        return poll(config, activeCategoryIds, activeSourceIds, activeChannelIds, new Cancellation());
+    }
+
+    Result poll(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds,
+                Collection<String> activeChannelIds, Cancellation cancellation) throws IOException, InterruptedException {
         synchronized (this) {
             if (closed || pollingThread != null) throw new IllegalStateException("Опрос недоступен");
             pollingThread = Thread.currentThread();
         }
         try {
-            return pollCycle(config, activeCategoryIds, activeSourceIds, activeChannelIds);
+            return pollCycle(config, activeCategoryIds, activeSourceIds, activeChannelIds, cancellation);
         } finally {
             synchronized (this) { pollingThread = null; }
         }
     }
 
     private Result pollCycle(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds,
-                             Collection<String> activeChannelIds)
+                             Collection<String> activeChannelIds, Cancellation cancellation)
             throws IOException, InterruptedException {
         Map<String, VacancySource> adapters;
         synchronized (this) {
-            if (Thread.interrupted() || closed) throw new InterruptedException();
+            cancellation.check();
+            if (closed) throw new InterruptedException();
             adapters = sources(config.http());
         }
         if (activeChannelIds == null) {
@@ -136,7 +144,9 @@ public final class PollEngine implements AutoCloseable {
                 .filter(category -> activeCategoryIds == null || activeCategoryIds.contains(category.id())).toList();
         if (categories.isEmpty() || knownSites.isEmpty()) {
             log.accept(categories.isEmpty() ? "Категории не выбраны" : "Источники не выбраны");
-            return new Result(List.of(), new VacancyStore.MergeResult(store(config).load(), List.of()), 0, Map.of());
+            var history = store(config).load();
+            cancellation.beginCommit();
+            return new Result(List.of(), new VacancyStore.MergeResult(history, List.of()), 0, Map.of());
         }
         var categoryTotals = new LinkedHashMap<String, Integer>();
         var tasks = new ArrayList<PollTask>();
@@ -148,6 +158,7 @@ public final class PollEngine implements AutoCloseable {
         var hostPermits = new HashMap<String, Semaphore>();
         hostLimits.forEach((host, limit) -> hostPermits.put(host, new Semaphore(limit)));
         for (var category : categories) {
+            cancellation.check();
             categoryTotals.put(category.id(), 0);
             var queries = QueryExpander.expand(category.queries(), config.levelWords());
             for (var site : knownSites) {
@@ -158,8 +169,9 @@ public final class PollEngine implements AutoCloseable {
                 }
             }
         }
-        var results = executeTasks(tasks, adapters, config);
+        var results = executeTasks(tasks, adapters, config, cancellation);
         for (int i = 0; i < tasks.size(); i++) {
+            cancellation.check();
             var task = tasks.get(i);
             var result = results[i];
             if (!result.success()) { failed++; continue; }
@@ -173,9 +185,10 @@ public final class PollEngine implements AutoCloseable {
                 if (first == null || first.category().equals(vacancy.category())) updates.add(vacancy);
             }
         }
-        if (Thread.interrupted() || closed) throw new InterruptedException();
+        if (closed) throw new InterruptedException();
         if (succeeded == 0 && failed > 0) throw new IOException("Не удалось опросить ни одного источника");
         var vacancies = List.copyOf(found.values());
+        cancellation.beginCommit();
         var saved = store(config).merge(updates, Instant.now());
         if (saved.csvWarning() != null) log.accept(saved.csvWarning());
         log.accept("Цикл завершён: уникальных " + vacancies.size() + ", новых " + saved.newlyFound().size()
@@ -186,7 +199,8 @@ public final class PollEngine implements AutoCloseable {
         return new Result(vacancies, saved, failed, Collections.unmodifiableMap(sourceTotals));
     }
 
-    private TaskResult[] executeTasks(List<PollTask> tasks, Map<String, VacancySource> adapters, AppConfig config)
+    private TaskResult[] executeTasks(List<PollTask> tasks, Map<String, VacancySource> adapters, AppConfig config,
+                                      Cancellation cancellation)
             throws IOException, InterruptedException {
         var globalPermits = new Semaphore(config.polling().concurrency());
         var cancelled = new AtomicBoolean();
@@ -196,23 +210,28 @@ public final class PollEngine implements AutoCloseable {
         var completions = new ExecutorCompletionService<IndexedResult>(executor);
         try {
             for (int i = 0; i < tasks.size(); i++) {
-                if (Thread.interrupted() || closed) throw new InterruptedException();
+                cancellation.check();
+                if (closed) throw new InterruptedException();
                 int index = i;
                 var task = tasks.get(i);
                 futures.add(completions.submit(() -> new IndexedResult(index,
-                        executeTask(task, adapters, config, globalPermits, cancelled))));
+                        executeTask(task, adapters, config, globalPermits, cancelled, cancellation))));
             }
             // Получаем завершения сразу, но объединяем результаты в порядке конфигурации.
-            for (int i = 0; i < futures.size(); i++) {
-                try {
-                    var completed = completions.take().get();
-                    results[completed.index()] = completed.result();
+            cancellation.startWaiting();
+            try {
+                for (int i = 0; i < futures.size(); i++) {
+                    try {
+                        var completed = completions.take().get();
+                        results[completed.index()] = completed.result();
+                    } catch (ExecutionException ex) {
+                        if (ex.getCause() instanceof InterruptedException ie) throw ie;
+                        if (ex.getCause() instanceof Error error) throw error;
+                        throw new IOException("Сбой задачи опроса", ex.getCause());
+                    }
                 }
-                catch (ExecutionException ex) {
-                    if (ex.getCause() instanceof InterruptedException ie) throw ie;
-                    if (ex.getCause() instanceof Error error) throw error;
-                    throw new IOException("Сбой задачи опроса", ex.getCause());
-                }
+            } finally {
+                cancellation.stopWaiting();
             }
             return results;
         } finally {
@@ -239,13 +258,15 @@ public final class PollEngine implements AutoCloseable {
     }
 
     private TaskResult executeTask(PollTask task, Map<String, VacancySource> adapters, AppConfig config,
-                                   Semaphore globalPermits, AtomicBoolean cancelled) throws InterruptedException {
+                                    Semaphore globalPermits, AtomicBoolean cancelled, Cancellation cancellation)
+            throws InterruptedException {
         // Очередь одного хоста не занимает permits, доступные другим хостам.
         task.hostPermits().acquire();
         try {
             globalPermits.acquire();
             try {
-                if (Thread.interrupted() || cancelled.get() || closed) throw new InterruptedException();
+                cancellation.check();
+                if (cancelled.get() || closed) throw new InterruptedException();
                 return search(task, adapters, config);
             } finally {
                 globalPermits.release();
@@ -264,6 +285,13 @@ public final class PollEngine implements AutoCloseable {
             var passed = results.stream().filter(v -> VacancyFilter.matches(v, task.category(), config.filters().excludeCompanies()))
                     .map(v -> v.withCategory(task.category().id())).toList();
             log.accept(prefix + "«" + task.query() + "»: найдено " + results.size() + ", после фильтров " + passed.size());
+            if ("companies".equals(task.site().type())) {
+                var totals = new LinkedHashMap<String, Long>();
+                for (var vacancy : results) totals.putIfAbsent(companyId(vacancy), 0L);
+                for (var vacancy : passed) totals.merge(companyId(vacancy), 1L, Long::sum);
+                totals.forEach((id, count) -> log.accept("[" + task.category().id() + "][companies:" + id
+                        + "] «" + task.query() + "»: после фильтров " + count));
+            }
             return new TaskResult(true, passed);
         } catch (IOException | RuntimeException ex) {
             log.accept(prefix + "Ошибка: " + ex);
@@ -271,9 +299,50 @@ public final class PollEngine implements AutoCloseable {
         }
     }
 
+    private static String companyId(Vacancy vacancy) {
+        String id = vacancy.externalId();
+        int separator = id.indexOf(':');
+        return separator > 0 ? id.substring(0, separator) : "unknown";
+    }
+
     private record PollTask(AppConfig.Category category, AppConfig.Site site, String query, Semaphore hostPermits) { }
     private record IndexedResult(int index, TaskResult result) { }
     private record TaskResult(boolean success, List<Vacancy> vacancies) { }
+
+    static final class Cancellation {
+        private volatile boolean cancelled;
+        private boolean committing;
+        private Thread waiter;
+
+        synchronized boolean cancel() {
+            if (cancelled || committing) return false;
+            cancelled = true;
+            // Прерываем только ожидание результатов: оно отменит Future задач, а HTTP-транспорт отменит обмен.
+            if (waiter != null) waiter.interrupt();
+            return true;
+        }
+
+        boolean isCancelled() { return cancelled; }
+
+        void check() throws InterruptedException {
+            if (Thread.interrupted() || cancelled) throw new InterruptedException();
+        }
+
+        synchronized void startWaiting() throws InterruptedException {
+            check();
+            waiter = Thread.currentThread();
+        }
+
+        synchronized void stopWaiting() {
+            waiter = null;
+            if (cancelled) Thread.interrupted();
+        }
+
+        synchronized void beginCommit() throws InterruptedException {
+            check();
+            committing = true;
+        }
+    }
 
     static VacancyStore store(AppConfig config) {
         String defaultCategory = config.categories().isEmpty() ? "java" : config.categories().getFirst().id();
@@ -286,6 +355,10 @@ public final class PollEngine implements AutoCloseable {
         for (var site : config.sites()) {
             String type = site.type();
             if (!site.enabled() || !adapters.containsKey(type)) continue;
+            if ("companies".equals(type)) {
+                labels.putIfAbsent(type, "Компании (карьерные сайты)");
+                continue;
+            }
             String host = site.url() == null ? null : URI.create(site.url()).getHost();
             labels.putIfAbsent(type, host == null || host.equalsIgnoreCase(type) ? type : type + " (" + host + ")");
         }

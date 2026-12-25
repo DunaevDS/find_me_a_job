@@ -3,6 +3,8 @@ package com.jobwatcher.source;
 import com.jobwatcher.config.AppConfig;
 import com.jobwatcher.model.Vacancy;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.URI;
@@ -374,6 +376,26 @@ class HireHiSourceParseHtmlTest {
         assertTrue(log.stream().anyMatch(line -> line.contains("HireHi") && line.contains("страница 2")), log.toString());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {404, 410})
+    void latePageNotFoundOrGoneStopsPaginationWithoutWarning(int status) throws Exception {
+        List<Integer> requests = new ArrayList<>();
+        List<String> log = new ArrayList<>();
+        SourceSupport.Transport transport = (uri, userAgent, accept) -> {
+            int page = page(uri);
+            requests.add(page);
+            return page == 1 ? new SourceSupport.Response(200, pageWithCards(701))
+                    : new SourceSupport.Response(status, "");
+        };
+        HireHiSource source = new HireHiSource(transport, log::add);
+
+        List<Vacancy> result = source.search(site(3, null), "java", "UA/1.0");
+
+        assertEquals(List.of("701"), result.stream().map(Vacancy::externalId).toList());
+        assertEquals(List.of(1, 2), requests);
+        assertTrue(log.isEmpty(), log.toString());
+    }
+
     @Test
     void firstPageErrorPropagates() {
         List<String> log = new ArrayList<>();
@@ -389,16 +411,17 @@ class HireHiSourceParseHtmlTest {
         assertTrue(log.isEmpty(), log.toString());
     }
 
-    @Test
-    void firstPageNonSuccessStatusPropagatesHttpStatusException() {
+    @ParameterizedTest
+    @ValueSource(ints = {403, 404, 410})
+    void firstPageNonSuccessStatusPropagatesHttpStatusException(int status) {
         List<String> log = new ArrayList<>();
-        SourceSupport.Transport transport = (uri, userAgent, accept) -> new SourceSupport.Response(403, "");
+        SourceSupport.Transport transport = (uri, userAgent, accept) -> new SourceSupport.Response(status, "");
         HireHiSource source = new HireHiSource(transport, log::add);
 
         SourceSupport.HttpStatusException error = assertThrows(SourceSupport.HttpStatusException.class,
                 () -> source.search(site(2, null), "java", "UA/1.0"));
 
-        assertEquals(403, error.statusCode());
+        assertEquals(status, error.statusCode());
         assertTrue(log.isEmpty(), log.toString());
     }
 

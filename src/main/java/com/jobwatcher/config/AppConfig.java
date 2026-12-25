@@ -57,6 +57,11 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         return Collections.unmodifiableMap(result);
     }
 
+    public AppConfig withTheme(String theme) {
+        return new AppConfig(interval, runOnStart, queries, levelWords, sites, filters, windowsToast, userAgent, dataDir,
+                categories, http, polling, ui.withTheme(theme), notifications, loadWarnings);
+    }
+
     public record Category(String id, String label, List<Query> queries, List<String> includeKeywords,
                            List<String> excludeKeywords) {
         public Category {
@@ -99,10 +104,34 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
     }
 
     public record UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight,
-                             List<String> intervalPresets) {
+                              List<String> intervalPresets, String theme, List<String> hiddenColumns,
+                              List<String> levelFilter, List<String> companyFilter) {
+        public static final String DEFAULT_THEME = "light";
+
         public UiSettings {
             intervalOptionsMinutes = List.copyOf(intervalOptionsMinutes);
             intervalPresets = List.copyOf(intervalPresets);
+            validateTheme(theme);
+            hiddenColumns = TablePreferences.normalizeHidden(hiddenColumns);
+            levelFilter = TablePreferences.normalizeLevels(levelFilter);
+            companyFilter = TablePreferences.normalizeCompanies(companyFilter);
+        }
+
+        public UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight,
+                          List<String> intervalPresets, String theme, List<String> hiddenColumns,
+                          List<String> levelFilter) {
+            this(intervalOptionsMinutes, logMaxLines, windowWidth, windowHeight, intervalPresets, theme, hiddenColumns,
+                    levelFilter, List.of());
+        }
+
+        public UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight,
+                          List<String> intervalPresets, String theme) {
+            this(intervalOptionsMinutes, logMaxLines, windowWidth, windowHeight, intervalPresets, theme, List.of(), List.of());
+        }
+
+        public UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight,
+                          List<String> intervalPresets) {
+            this(intervalOptionsMinutes, logMaxLines, windowWidth, windowHeight, intervalPresets, DEFAULT_THEME);
         }
 
         public UiSettings(List<Integer> intervalOptionsMinutes, int logMaxLines, int windowWidth, int windowHeight) {
@@ -113,6 +142,18 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         public static UiSettings defaults() {
             return new UiSettings(List.of(60, 120, 180, 360, 720, 1440), 200, 1200, 750,
                     List.of("1h", "2h", "3h", "6h", "12h", "24h"));
+        }
+
+        public UiSettings withTheme(String theme) {
+            return this.theme.equals(theme) ? this
+                    : new UiSettings(intervalOptionsMinutes, logMaxLines, windowWidth, windowHeight, intervalPresets,
+                            theme, hiddenColumns, levelFilter, companyFilter);
+        }
+
+        public static void validateTheme(String theme) {
+            if (!"light".equals(theme) && !"gray".equals(theme) && !"oled".equals(theme)) {
+                throw new IllegalArgumentException("ui.theme: ожидается light, gray или oled");
+            }
         }
     }
 
@@ -255,11 +296,21 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
 
     public record Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
                        String region, String city, String location, Integer timeoutSeconds, Path templatesDir,
-                        boolean maxPagesConfigured, Integer maxParallel) {
+                       boolean maxPagesConfigured, Integer maxParallel, Path companiesFile) {
+        static final String DEFAULT_COMPANIES_FILE = "companies.yaml";
+
         public Site {
             if (maxParallel != null && (maxParallel < 1 || maxParallel > 16)) {
                 throw new IllegalArgumentException("sites[].maxParallel: ожидается 1..16");
             }
+            if (companiesFile == null && "companies".equals(type)) companiesFile = Path.of(DEFAULT_COMPANIES_FILE);
+        }
+
+        public Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
+                    String region, String city, String location, Integer timeoutSeconds, Path templatesDir,
+                    boolean maxPagesConfigured, Integer maxParallel) {
+            this(type, enabled, url, area, areaId, maxPages, region, city, location, timeoutSeconds, templatesDir,
+                    maxPagesConfigured, maxParallel, null);
         }
 
         public Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,

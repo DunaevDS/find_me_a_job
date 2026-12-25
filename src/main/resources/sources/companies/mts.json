@@ -1,0 +1,19 @@
+{
+  "listingPath": "/vacancies",
+  "queryParameter": "search",
+  "cardSelector": "a.vacancy-card[href]",
+  "vacancyPathRegex": "/vacancy/([0-9]+)/?",
+  "allowedHosts": ["job.mts.ru"],
+  "emptySelector": ".vacancies-content .ui-card-empty",
+  "nextSelector": "a.listing-pagination__arrow[aria-label=Следующая страница]",
+  "pageParameter": "page",
+  "maxPages": 2,
+  "dateFormats": ["d MMMM uuuu 'г.'"],
+  "fields": {
+    "title": ".vacancy-card__title",
+    "salary": ".vacancy-card__salary",
+    "city": ".vacancy-card__label__item:not(._category):last-child",
+    "level": ".vacancy-card__label",
+    "published": ".vacancy-card__date"
+  }
+}

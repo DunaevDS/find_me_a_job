@@ -125,26 +125,31 @@ public final class VacancyStore {
     }
 
     public MarkViewedResult markViewedWithResult(Collection<String> keys) throws IOException {
+        return setViewed(keys, true);
+    }
+
+    public MarkViewedResult setViewed(Collection<String> keys, boolean viewed) throws IOException {
         Set<String> selectedKeys = Set.copyOf(keys);
+        boolean isNew = !viewed;
         return withLock(dir -> {
             List<StoredVacancy> current = loadUnlocked(dir);
             if (selectedKeys.isEmpty()) return new MarkViewedResult(current, 0, null);
 
-            var viewed = new ArrayList<StoredVacancy>(current.size());
+            var updated = new ArrayList<StoredVacancy>(current.size());
             int markedCount = 0;
             for (StoredVacancy stored : current) {
-                if (stored.isNew() && selectedKeys.contains(stored.vacancy().key())) {
-                    viewed.add(new StoredVacancy(stored.vacancy(), stored.firstSeenAt(), stored.lastSeenAt(), false,
+                if (stored.isNew() != isNew && selectedKeys.contains(stored.vacancy().key())) {
+                    updated.add(new StoredVacancy(stored.vacancy(), stored.firstSeenAt(), stored.lastSeenAt(), isNew,
                             stored.notifiedChannels()));
                     markedCount++;
                 } else {
-                    viewed.add(stored);
+                    updated.add(stored);
                 }
             }
             if (markedCount == 0) return new MarkViewedResult(current, 0, null);
 
-            List<StoredVacancy> updated = List.copyOf(viewed);
-            return new MarkViewedResult(updated, markedCount, save(dir, updated));
+            List<StoredVacancy> saved = List.copyOf(updated);
+            return new MarkViewedResult(saved, markedCount, save(dir, saved));
         });
     }
 

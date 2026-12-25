@@ -1,0 +1,13 @@
+{
+  "listingPath": "/careers/all/",
+  "homePath": "/careers",
+  "cardSelector": ".vacancies__cards .card",
+  "anchorSelector": "a.card__btn[href]",
+  "vacancyPathRegex": "/careers/all/vacancy/([0-9]+)/?",
+  "allowedHosts": ["selectel.ru"],
+  "fields": {
+    "title": ".card-body h4",
+    "city": ".card-footer__price-value",
+    "level": ".card-header__tags"
+  }
+}

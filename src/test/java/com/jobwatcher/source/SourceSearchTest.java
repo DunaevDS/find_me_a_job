@@ -209,6 +209,31 @@ class SourceSearchTest {
     }
 
     @Test
+    void hhHtmlLogsMalformedCardsOncePerPage() throws Exception {
+        var log = new ArrayList<String>();
+        String malformed = "<article data-qa=\"vacancy-serp__vacancy\"></article>";
+        SourceSupport.Transport transport = (uri, userAgent, accept) -> {
+            if ("api.hh.ru".equals(uri.getHost())) return new SourceSupport.Response(500, "");
+            if (uri.getQuery().contains("page=0")) {
+                return new SourceSupport.Response(200, hhHtmlCard(701).repeat(2) + malformed.repeat(2));
+            }
+            if (uri.getQuery().contains("page=1")) {
+                return new SourceSupport.Response(200, hhHtmlCard(702) + malformed);
+            }
+            return new SourceSupport.Response(200, hhHtmlCard(703));
+        };
+        var source = new HhSource(transport, log::add);
+
+        var result = source.search(site("hh", HH_AREA_URL, null, 95, 3), "java", "UA/1.0");
+
+        assertEquals(List.of("701", "702", "703"), result.stream().map(Vacancy::externalId).toList());
+        var htmlLog = log.stream().filter(line -> line.startsWith("HH HTML:")).toList();
+        assertEquals(2, htmlLog.size(), htmlLog.toString());
+        assertTrue(htmlLog.get(0).contains("карточек: 2") && htmlLog.get(0).contains("page=0"), htmlLog.toString());
+        assertTrue(htmlLog.get(1).contains("карточек: 1") && htmlLog.get(1).contains("page=1"), htmlLog.toString());
+    }
+
+    @Test
     void hhHtmlLateErrorReturnsPartialResults() throws Exception {
         List<URI> requests = new ArrayList<>();
         SourceSupport.Transport transport = (uri, userAgent, accept) -> {

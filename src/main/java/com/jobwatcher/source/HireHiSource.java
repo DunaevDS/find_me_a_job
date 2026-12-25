@@ -43,7 +43,7 @@ public final class HireHiSource implements VacancySource {
         SourceTemplate template = SourceTemplate.load(SOURCE, site.templatesDir());
         return HtmlListingSearch.search(site, query, template, "HireHi", transport, log,
                 (document, base, term, malformed) -> parse(document, base, term, malformed, template),
-                document -> knownEmpty(document, template));
+                document -> knownEmpty(document, template), status -> status == 404 || status == 410);
     }
 
     public static List<Vacancy> parseHtml(String html, String baseUrl, String query) {

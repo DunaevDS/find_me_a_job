@@ -13,16 +13,21 @@ public final class Levels {
             if (text == null) continue;
             var matcher = WORD.matcher(text.toLowerCase(Locale.ROOT));
             while (matcher.find()) {
-                String level = switch (matcher.group()) {
-                    case "junior", "джун", "джуниор", "intern", "стажер", "стажёр" -> "junior";
-                    case "middle", "мидл", "миддл" -> "middle";
-                    case "senior", "сеньор", "сениор" -> "senior";
-                    case "lead", "ведущий", "ведущая", "тимлид" -> "lead";
-                    default -> null;
-                };
+                String level = canonicalWord(matcher.group());
                 if (level != null) return level;
             }
         }
         return "—";
+    }
+
+    public static String canonicalWord(String word) {
+        if (word == null) return null;
+        return switch (word.strip().toLowerCase(Locale.ROOT)) {
+            case "junior", "джун", "джуниор", "intern", "стажер", "стажёр" -> "junior";
+            case "middle", "мидл", "миддл" -> "middle";
+            case "senior", "сеньор", "сениор" -> "senior";
+            case "lead", "ведущий", "ведущая", "тимлид" -> "lead";
+            default -> null;
+        };
     }
 }

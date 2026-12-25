@@ -1,0 +1,59 @@
+# Карьерные сайты для источника companies.
+# enabled: true — опрашивать; template — JSON в resources/sources/companies/.
+# sector: large | mid | gov. maxPages ограничивает пагинацию одной компании.
+companies:
+  - id: yandex
+    name: Яндекс
+    sector: large
+    enabled: true
+    template: yandex
+    url: "https://yandex.ru/jobs/"
+    maxPages: 1  # Публичная выдача повторяла первую страницу.
+  - id: mts
+    name: МТС
+    sector: large
+    enabled: true
+    template: mts
+    url: "https://job.mts.ru/"
+    maxPages: 2
+  - id: selectel
+    name: Selectel
+    sector: mid
+    enabled: true
+    template: selectel
+    url: "https://selectel.ru/"
+    maxPages: 1  # Общий список, без серверного текстового поиска.
+  - id: talent_mos
+    name: Правительство Москвы (talent.mos.ru)
+    sector: gov
+    enabled: true
+    template: talent_mos
+    url: "https://talent.mos.ru/"
+    maxPages: 2
+
+  # Кандидаты, не участвующие в опросе. Причины отражают проверку в текущей сети.
+  - {id: sber, name: Сбер, sector: large, enabled: false, url: "https://rabota.sber.ru/", note: "SPA, публичный API не найден"}
+  - {id: tbank, name: Т-Банк, sector: large, enabled: false, url: "https://www.tbank.ru/career/", note: "Нет соединения"}
+  - {id: vk, name: VK, sector: large, enabled: false, url: "https://team.vk.com/", note: "Нет соединения; альтернативный проверенный путь вернул 404"}
+  - {id: ozon, name: Ozon, sector: large, enabled: false, url: "https://job.ozon.ru/", note: "Редирект на антибот-проверку"}
+  - {id: wildberries, name: Wildberries, sector: large, enabled: false, note: "Нет соединения"}
+  - {id: luxoft, name: Luxoft, sector: large, enabled: false, note: "HTTP 403"}
+  - {id: grid_dynamics, name: Grid Dynamics, sector: large, enabled: false, note: "HTTP 403"}
+  - {id: dataart, name: DataArt, sector: large, enabled: false, note: "Нет соединения"}
+  - {id: kaspersky, name: Kaspersky, sector: large, enabled: false, note: "Проверенный путь вернул 404; нужен URL открытой выдачи"}
+  - {id: cloudru, name: Cloud.ru, sector: large, enabled: false, note: "Проверенный путь вернул 404; нужен URL открытой выдачи"}
+  - {id: rostelecom, name: Ростелеком, sector: large, enabled: false, url: "https://career.rt.ru/", note: "Нет соединения; альтернативная страница не содержит списка"}
+  - {id: rosatom, name: Росатом, sector: gov, enabled: false, url: "https://rosatom-career.ru/", note: "SPA без вакансий в исходном HTML"}
+  - {id: rzd, name: РЖД, sector: gov, enabled: false, note: "Нет соединения"}
+  - {id: domrf, name: Дом.РФ, sector: gov, enabled: false, note: "Нет соединения"}
+  - {id: gosuslugi, name: Госуслуги, sector: gov, enabled: false, note: "Проверенная карьерная страница без списка вакансий"}
+  - {id: gazprom_neft, name: Газпром нефть, sector: large, enabled: false, note: "Проверенный путь вернул 404"}
+  - {id: sibur, name: СИБУР, sector: large, enabled: false, note: "Нужно найти публичный раздел вакансий"}
+  - {id: nornickel, name: Норникель, sector: large, enabled: false, url: "https://career.nornickel.ru/vacancies/", note: "Обычной HTML-выдачи нет; нужен отдельный адаптер"}
+  - {id: ptsecurity, name: Positive Technologies, sector: mid, enabled: false, note: "Нет соединения"}
+  - {id: kontur, name: Контур, sector: mid, enabled: false, note: "Нужен проверенный адрес публичной выдачи"}
+  - {id: crok, name: КРОК, sector: mid, enabled: false, note: "Проверенный адрес не даёт HTML-выдачу; нужен адаптер"}
+  - {id: lanit, name: ЛАНИТ, sector: mid, enabled: false, note: "Нужен проверенный адрес публичной выдачи"}
+  - {id: innostage, name: Innostage, sector: mid, enabled: false, note: "Нужен проверенный адрес публичной выдачи"}
+  - {id: bars, name: БАРС, sector: mid, enabled: false, note: "Нужен проверенный адрес публичной выдачи"}
+  - {id: icl, name: ICL, sector: mid, enabled: false, note: "Публичный список ещё не проверяли"}

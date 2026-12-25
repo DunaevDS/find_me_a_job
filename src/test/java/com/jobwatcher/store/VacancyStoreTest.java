@@ -180,6 +180,43 @@ class VacancyStoreTest {
     }
 
     @Test
+    void setViewedFalseRestoresOnlySelectedFlagsWithoutChangingTimestampsOrDeliveryHistory() throws IOException {
+        Path dataDir = tempDir.resolve("restore-unread");
+        VacancyStore store = new VacancyStore(dataDir);
+        Vacancy first = vacancy("hh", "1", "Java Developer", "Acme", PUBLISHED_1, "q1");
+        Vacancy second = vacancy("hh", "2", "DevOps", "Gamma", PUBLISHED_2, "q2");
+        var keys = List.of(first.key(), second.key());
+        store.merge(List.of(first, second), T1);
+        store.merge(List.of(first), T2);
+        store.markNotified(keys, "telegram");
+        store.setViewed(keys, true);
+
+        var selected = List.of(first.key(), first.key(), "hh:missing");
+        var result = store.setViewed(selected, false);
+
+        assertEquals(1, result.markedCount());
+        assertNull(result.csvWarning());
+        assertEquals(List.of(new StoredVacancy(first, T1, T2, true, Set.of("telegram")),
+                new StoredVacancy(second, T1, T1, false, Set.of("telegram"))), result.vacancies());
+        assertEquals(result.vacancies(), new VacancyStore(dataDir).load());
+        Path jsonPath = dataDir.resolve("vacancies.json");
+        Path csvPath = dataDir.resolve("vacancies.csv");
+        assertTrue(Files.readString(csvPath, StandardCharsets.UTF_8).contains("hh;Java;Да;Java Developer"));
+        Files.setLastModifiedTime(jsonPath, FileTime.from(T1));
+        Files.setLastModifiedTime(csvPath, FileTime.from(T1));
+        FileTime jsonTime = Files.getLastModifiedTime(jsonPath);
+        FileTime csvTime = Files.getLastModifiedTime(csvPath);
+
+        var repeated = store.setViewed(selected, false);
+
+        assertEquals(0, repeated.markedCount());
+        assertEquals(result.vacancies(), repeated.vacancies());
+        assertNull(repeated.csvWarning());
+        assertEquals(jsonTime, Files.getLastModifiedTime(jsonPath));
+        assertEquals(csvTime, Files.getLastModifiedTime(csvPath));
+    }
+
+    @Test
     void mergeEmptyListCreatesEmptyStorage() throws IOException {
         Path dataDir = tempDir.resolve("empty");
         VacancyStore store = new VacancyStore(dataDir);

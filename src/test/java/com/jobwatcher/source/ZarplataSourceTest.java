@@ -191,7 +191,7 @@ class ZarplataSourceTest {
 
         assertEquals(List.of("901"), result.stream().map(Vacancy::externalId).toList());
         assertEquals(2, requests.size(), "повторная страница должна остановить пагинацию");
-        assertTrue(log.stream().anyMatch(line -> line.contains("некорректная вакансия")), log.toString());
+        assertEquals(2, log.stream().filter(line -> line.contains("пропущено некорректных карточек: 1")).count(), log.toString());
     }
 
     @Test

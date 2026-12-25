@@ -29,6 +29,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -46,9 +47,10 @@ import java.util.regex.Pattern;
 
 public final class ConfigLoader {
     private static final Set<String> SUPPORTED_TYPES = Set.of("hh", "habr", "trudvsem", "zarplata", "superjob",
-            "gorodrabot", "hirehi", "dreamjob", "workaem", "vacario", "linkedin");
+            "gorodrabot", "hirehi", "dreamjob", "workaem", "vacario", "linkedin", "companies");
     private static final String DEFAULT_YAML = "/default-config.yaml";
     private static final String DEFAULT_JSON = "/default-config.json";
+    private static final String DEFAULT_COMPANIES_YAML = "/default-companies.yaml";
     private static final String LOCAL_YAML = "config.local.yaml";
     private static final Pattern INTERVAL_TOKEN = Pattern.compile("\\p{javaWhitespace}*([0-9]+)(mi?|ss?|h|d)");
     private static final Pattern ENV_REFERENCE = Pattern.compile("\\$\\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)}");
@@ -94,6 +96,7 @@ public final class ConfigLoader {
         if (Files.notExists(path)) {
             Files.createDirectories(path.getParent());
             try (var stream = resource(yaml ? DEFAULT_YAML : DEFAULT_JSON)) { Files.copy(stream, path); }
+            if (yaml) copyDefaultCompanies(path.resolveSibling(AppConfig.Site.DEFAULT_COMPANIES_FILE));
             throw new IOException("Создан пример конфига: " + path + ". Проверьте настройки и повторите запуск или нажмите «Обновить список».");
         }
         ObjectNode tree;
@@ -130,6 +133,14 @@ public final class ConfigLoader {
         return stream;
     }
 
+    private static void copyDefaultCompanies(Path path) throws IOException {
+        try (var stream = ConfigLoader.class.getResourceAsStream(DEFAULT_COMPANIES_YAML)) {
+            if (stream != null) Files.copy(stream, path);
+        } catch (FileAlreadyExistsException ignored) {
+            // Не заменяем каталог пользователя.
+        }
+    }
+
     public static boolean isYaml(Path path) {
         Path fileName = path.getFileName();
         if (fileName == null) return false;
@@ -139,6 +150,10 @@ public final class ConfigLoader {
 
     public static Path localConfigPath(Path path) {
         return absolute(path).resolveSibling(LOCAL_YAML);
+    }
+
+    static ObjectNode readYamlObject(InputStream stream, String error) throws IOException {
+        return readTree(stream, true, error, false);
     }
 
     private static ObjectNode readTree(InputStream stream, boolean yaml, String error, boolean allowEmpty) throws IOException {
@@ -238,7 +253,15 @@ public final class ConfigLoader {
             if (tree.get("ui") instanceof ObjectNode ui && ui.hasNonNull("intervalPresets")) {
                 ui.remove("intervalOptionsMinutes");
             }
-            return convert(MAPPER.treeToValue(env.expand(tree), RawConfig.class), path, warnings, legacyJson);
+            env.expand(tree, tree.get("ui"));
+            JsonNode themeValue = tree.path("ui").path("theme");
+            String theme = themeValue.isMissingNode() ? AppConfig.UiSettings.DEFAULT_THEME : themeValue.textValue();
+            try {
+                AppConfig.UiSettings.validateTheme(theme);
+            } catch (IllegalArgumentException ex) {
+                throw new IOException("Некорректный конфиг: " + ex.getMessage() + context);
+            }
+            return convert(MAPPER.treeToValue(tree, RawConfig.class), path, warnings, legacyJson);
         } catch (JsonProcessingException ex) {
             throw new IOException("Некорректный конфиг: проверьте типы значений" + context);
         } catch (EnvResolutionException ex) {
@@ -254,10 +277,19 @@ public final class ConfigLoader {
         private EnvExpansion(Function<String, String> resolver) { this.resolver = resolver; }
 
         private JsonNode expand(JsonNode value) {
+            return expand(value, null);
+        }
+
+        private JsonNode expand(JsonNode value, JsonNode ui) {
             if (value instanceof ObjectNode object) {
-                object.fields().forEachRemaining(field -> field.setValue(expand(field.getValue())));
+                object.fields().forEachRemaining(field -> {
+                    // Сохранённые названия компаний — литералы, даже если содержат ${...}.
+                    if (object != ui || !"companyFilter".equals(field.getKey())) {
+                        field.setValue(expand(field.getValue(), ui));
+                    }
+                });
             } else if (value instanceof ArrayNode array) {
-                for (int i = 0; i < array.size(); i++) array.set(i, expand(array.get(i)));
+                for (int i = 0; i < array.size(); i++) array.set(i, expand(array.get(i), ui));
             } else if (value != null && value.isTextual()) {
                 String text = value.textValue();
                 if (text.contains("${")) return TextNode.valueOf(expand(text));
@@ -334,12 +366,15 @@ public final class ConfigLoader {
         List<AppConfig.Site> sites = list(raw.sites()).stream().map(site -> {
             String type = normalizeSiteType(site.type());
             String url = site.url();
-            if (on(site.enabled()) && SUPPORTED_TYPES.contains(type)) {
-                URI uri = URI.create(url == null ? "" : url);
-                if (uri.getHost() == null || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
-                    throw new IllegalArgumentException("sites[].url: ожидается HTTP(S) URL для " + type);
-                }
+            boolean companies = "companies".equals(type);
+            if (on(site.enabled()) && SUPPORTED_TYPES.contains(type)
+                    && !(companies && (url == null || url.isBlank())) && !isHttpUrl(url)) {
+                throw new IllegalArgumentException("sites[].url: ожидается HTTP(S) URL для " + type);
             }
+            String companiesFile = site.companiesFile();
+            if (companies) companiesFile = blankDefault(companiesFile, AppConfig.Site.DEFAULT_COMPANIES_FILE);
+            Path companiesPath = companiesFile == null || companiesFile.isBlank() ? null
+                    : path.getParent().resolve(companiesFile.strip()).normalize();
             Integer timeout = site.timeoutSeconds();
             if (timeout != null && (timeout < 5 || timeout > 300)) {
                 throw new IllegalArgumentException("sites[].timeoutSeconds должен быть в диапазоне 5–300");
@@ -350,7 +385,7 @@ public final class ConfigLoader {
             return new AppConfig.Site(type, on(site.enabled()), url, site.area(), site.areaId(), pages,
                     site.region() == null ? null : site.region().strip(), site.city() == null ? null : site.city().strip(),
                     site.location() == null ? null : site.location().strip(), timeout,
-                     path.getParent().resolve("sources"), site.maxPages() != null, site.maxParallel());
+                    path.getParent().resolve("sources"), site.maxPages() != null, site.maxParallel(), companiesPath);
         }).toList();
         RawFilters rawFilters = raw.filters();
         var filters = rawFilters == null ? new AppConfig.Filters(List.of(), List.of(), List.of()) : new AppConfig.Filters(
@@ -412,22 +447,26 @@ public final class ConfigLoader {
         int logMaxLines = bounded("ui.logMaxLines", raw.logMaxLines(), defaults.logMaxLines(), 1, 10_000);
         int windowWidth = bounded("ui.windowWidth", raw.windowWidth(), defaults.windowWidth(), 400, 4000);
         int windowHeight = bounded("ui.windowHeight", raw.windowHeight(), defaults.windowHeight(), 400, 4000);
+        String theme = raw.theme() == null ? defaults.theme() : raw.theme();
+        List<Integer> intervals;
+        List<String> presets;
         if (raw.intervalPresets() != null) {
-            var presets = list(raw.intervalPresets()).stream().map(String::strip).distinct().toList();
-            var intervals = presets.stream().map(preset -> parseInterval(preset, null))
+            presets = list(raw.intervalPresets()).stream().map(String::strip).distinct().toList();
+            intervals = presets.stream().map(preset -> parseInterval(preset, null))
                     .filter(duration -> duration.toSeconds() % 60 == 0 && duration.toMinutes() <= Integer.MAX_VALUE)
                     .map(duration -> (int) duration.toMinutes()).distinct().toList();
-            return new AppConfig.UiSettings(intervals, logMaxLines, windowWidth, windowHeight, presets);
+        } else if (raw.intervalOptionsMinutes() == null) {
+            intervals = defaults.intervalOptionsMinutes();
+            presets = defaults.intervalPresets();
+        } else {
+            intervals = list(raw.intervalOptionsMinutes()).stream().distinct().toList();
+            if (intervals.stream().anyMatch(minutes -> minutes <= 0)) {
+                throw new IllegalArgumentException("ui.intervalOptionsMinutes: минуты должны быть положительными");
+            }
+            presets = intervals.stream().map(minutes -> minutes + "m").toList();
         }
-        if (raw.intervalOptionsMinutes() == null) {
-            return new AppConfig.UiSettings(defaults.intervalOptionsMinutes(), logMaxLines, windowWidth, windowHeight,
-                    defaults.intervalPresets());
-        }
-        var intervals = list(raw.intervalOptionsMinutes()).stream().distinct().toList();
-        if (intervals.stream().anyMatch(minutes -> minutes <= 0)) {
-            throw new IllegalArgumentException("ui.intervalOptionsMinutes: минуты должны быть положительными");
-        }
-        return new AppConfig.UiSettings(intervals, logMaxLines, windowWidth, windowHeight);
+        return new AppConfig.UiSettings(intervals, logMaxLines, windowWidth, windowHeight, presets, theme,
+                 raw.hiddenColumns(), raw.levelFilter(), raw.companyFilter());
     }
 
     private static AppConfig.NotificationSettings notificationSettings(RawNotifications raw, Map<String, JsonNode> providers) {
@@ -536,6 +575,16 @@ public final class ConfigLoader {
     }
 
     private static String blankDefault(String value, String fallback) { return value == null || value.isBlank() ? fallback : value; }
+    static boolean isHttpUrl(String value) {
+        if (value == null) return false;
+        try {
+            URI uri = URI.create(value);
+            return uri.getHost() != null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()));
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
     private static boolean on(Boolean value) { return value == null || value; }
     private static Path absolute(Path path) { return path.toAbsolutePath().normalize(); }
     private static <T> List<T> list(List<T> value) {
@@ -552,13 +601,15 @@ public final class ConfigLoader {
     private record RawCategory(String id, String label, List<AppConfig.Query> queries,
                                List<String> includeKeywords, List<String> excludeKeywords) { }
     private record RawSite(String type, Boolean enabled, String url, String area, Integer areaId, Integer maxPages,
-                             String region, String city, String location, Integer timeoutSeconds, Integer maxParallel) { }
+                           String region, String city, String location, Integer timeoutSeconds, Integer maxParallel,
+                           String companiesFile) { }
     private record RawFilters(List<String> includeKeywords, List<String> excludeKeywords, List<String> excludeCompanies) { }
     private record RawHttp(Integer defaultTimeoutSeconds, String browserUserAgent, Integer retries, Integer retryDelayMs,
                            Integer maxResponseBytes, Integer hhApiPauseSeconds) { }
     private record RawPolling(Integer concurrency, Integer maxPerHost) { }
     private record RawUi(List<Integer> intervalOptionsMinutes, List<String> intervalPresets, Integer logMaxLines,
-                         Integer windowWidth, Integer windowHeight) { }
+                            Integer windowWidth, Integer windowHeight, String theme, List<String> hiddenColumns,
+                            List<String> levelFilter, List<String> companyFilter) { }
     private record RawNotifications(Boolean windowsToast, Integer toastTimeoutSeconds, Integer maxToastTitles,
                                     Integer toastMaxLength, RawDelivery delivery) { }
     private record RawDelivery(Integer batchSize, JsonNode telegram, JsonNode email) { }

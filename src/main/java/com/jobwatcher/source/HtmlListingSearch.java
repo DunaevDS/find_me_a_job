@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 
 import static com.jobwatcher.source.SourceSupport.*;
@@ -58,6 +59,13 @@ final class HtmlListingSearch {
                                 String sourceName, Transport transport, Consumer<String> log,
                                 Parser parser, Predicate<Document> knownEmpty)
             throws IOException, InterruptedException {
+        return search(site, query, template, sourceName, transport, log, parser, knownEmpty, status -> false);
+    }
+
+    static List<Vacancy> search(Site site, String query, SourceTemplate template,
+                                String sourceName, Transport transport, Consumer<String> log,
+                                Parser parser, Predicate<Document> knownEmpty, IntPredicate paginationEndStatus)
+            throws IOException, InterruptedException {
         Map<String, Vacancy> result = new LinkedHashMap<>();
         int firstPage = firstPage(template);
         for (int index = 0, limit = template.maxPages(site); index < limit; index++) {
@@ -67,6 +75,8 @@ final class HtmlListingSearch {
             try {
                 response = get(transport, uri, transport.settings().browserUserAgent(), "text/html", site.timeoutSeconds());
             } catch (IOException ex) {
+                if (index > 0 && ex instanceof HttpStatusException httpError
+                        && paginationEndStatus.test(httpError.statusCode())) break;
                 if (result.isEmpty()) throw ex;
                 log.accept(sourceName + ": страница " + page + ": " + ex.getMessage() + " (" + uri
                         + "); возвращаем собранные вакансии");

@@ -1,0 +1,16 @@
+{
+  "listingPath": "/jobs/vacancies",
+  "homePath": "/jobs",
+  "queryParameter": "text",
+  "cardSelector": "article[class*=VacancySnippet-module]",
+  "anchorSelector": "h2 a[href^=/jobs/vacancies/]",
+  "vacancyPathRegex": "/jobs/vacancies/[^/]+-([0-9]+)/?",
+  "allowedHosts": ["yandex.ru"],
+  "emptySelector": "[class*=VacanciesEmptyState-module]",
+  "fields": {
+    "title": "h2 a",
+    "city": "a[href^=/jobs/vacancies/city_]",
+    "description": "[class*=VacancySnippet-module][class*=__body] p",
+    "skills": "a[href^=/jobs/vacancies?skills=]"
+  }
+}

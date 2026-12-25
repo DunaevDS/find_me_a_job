@@ -1,0 +1,125 @@
+.theme-light {
+    -jw-window: #f5f6f8;
+    -jw-surface: #ffffff;
+    -jw-table: #ffffff;
+    -jw-alternate: #f4f6f9;
+    -jw-border: #c6ccd6;
+    -jw-text: #242a34;
+    -jw-muted: #4b5668;
+    -jw-accent: #275da9;
+    -jw-on-accent: #ffffff;
+    -jw-focus: #236bc2;
+    -jw-selection: #c9ddf8;
+    -jw-selection-idle: #dce7f6;
+}
+.theme-gray {
+    -jw-window: #222427;
+    -jw-surface: #2e3135;
+    -jw-table: #26282c;
+    -jw-alternate: #2b2d31;
+    -jw-border: #555b64;
+    -jw-text: #cdd1d8;
+    -jw-muted: #9fa6b2;
+    -jw-accent: #334c67;
+    -jw-on-accent: #f1f5fb;
+    -jw-focus: #93b7dd;
+    -jw-selection: #3a526d;
+    -jw-selection-idle: #383f4a;
+}
+.theme-oled {
+    -jw-window: #000000;
+    -jw-surface: #0e0e10;
+    -jw-table: #000000;
+    -jw-alternate: #0a0a0a;
+    -jw-border: #242424;
+    -jw-text: #d8d8dc;
+    -jw-muted: #a4a8b1;
+    -jw-accent: #163644;
+    -jw-on-accent: #e3e3e6;
+    -jw-focus: #73adbf;
+    -jw-selection: #182b36;
+    -jw-selection-idle: #131d25;
+}
+.theme-light, .theme-gray, .theme-oled {
+    -fx-base: -jw-surface;
+    -fx-background: -jw-window;
+    -fx-control-inner-background: -jw-table;
+    -fx-control-inner-background-alt: -jw-alternate;
+    -fx-accent: -jw-accent;
+    -fx-focus-color: -jw-focus;
+    -fx-faint-focus-color: transparent;
+    -fx-text-background-color: -jw-text;
+    -fx-text-base-color: -jw-text;
+    -fx-selection-bar: -jw-selection;
+    -fx-selection-bar-non-focused: -jw-selection-idle;
+    -fx-selection-bar-text: -jw-text;
+    -fx-background-color: -jw-window;
+}
+.app-shell .label, .app-shell .check-box, .app-shell .button, .app-shell .menu-button, .context-menu.theme-light .label, .context-menu.theme-gray .label, .context-menu.theme-oled .label,
+.text-input, .combo-box .list-cell, .table-cell, .table-view .column-header .label {
+    -fx-text-fill: -jw-text;
+}
+.app-shell { -fx-background-color: -jw-window; }
+.app-toolbar, .info-bar, .status-bar {
+    -fx-background-color: -jw-surface;
+    -fx-border-color: transparent transparent -jw-border transparent;
+}
+.app-toolbar { -fx-padding: 8; }
+.info-bar, .status-bar { -fx-padding: 6 8; }
+.menu-trigger { -fx-min-width: 44px; }
+.empty-state { -fx-padding: 16; }
+.info-bar .label, .section-label, .empty-state, .status-bar .label { -fx-text-fill: -jw-muted; }
+.status-bar .status-message { -fx-text-fill: -jw-text; }
+.button, .menu-button, .combo-box-base, .text-input {
+    -fx-background-color: -jw-border, -jw-surface;
+    -fx-background-insets: 0, 1;
+    -fx-background-radius: 6, 5;
+}
+.button, .menu-button, .combo-box-base { -fx-min-height: 32px; }
+.button:hover, .menu-button:hover, .combo-box-base:hover { -fx-background-color: -jw-border, -jw-alternate; }
+.button:focused, .menu-button:focused, .combo-box-base:focused, .text-input:focused {
+    -fx-background-color: -jw-focus, -jw-surface;
+    -fx-background-insets: 0, 2;
+}
+.button.primary-action { -fx-background-color: -jw-accent; -fx-text-fill: -jw-on-accent; -fx-font-weight: bold; }
+.button.primary-action:hover { -fx-background-color: derive(-jw-accent, 12%); }
+.button.primary-action:focused { -fx-background-color: -jw-focus, -jw-accent; -fx-background-insets: 0, 2; }
+.check-box .box {
+    -fx-background-color: -jw-border, -jw-surface;
+    -fx-background-insets: 0, 1;
+}
+.check-box:focused .box { -fx-background-color: -jw-focus, -jw-surface; }
+.check-box:selected .box { -fx-background-color: -jw-focus, -jw-accent; }
+.check-box:selected .mark { -fx-background-color: -jw-on-accent; }
+.vacancy-table { -fx-fixed-cell-size: 34px; }
+.vacancy-table, .vacancy-table .virtual-flow, .vacancy-table .corner { -fx-background-color: -jw-table; }
+.vacancy-table .column-header, .vacancy-table .column-header-background, .vacancy-table .filler {
+    -fx-background-color: -jw-surface;
+    -fx-border-color: transparent transparent -jw-border transparent;
+}
+.vacancy-table .column-header .label { -fx-padding: 7 6; }
+.vacancy-table .table-row-cell { -fx-background-color: -jw-table; }
+.vacancy-table .table-row-cell:odd:filled { -fx-background-color: -jw-alternate; }
+.vacancy-table .table-row-cell:filled:selected { -fx-background-color: -jw-selection-idle; }
+.vacancy-table:focused .table-row-cell:filled:selected { -fx-background-color: -jw-selection; }
+.vacancy-table .table-row-cell:filled:selected .table-cell { -fx-text-fill: -jw-text; }
+.vacancy-table .table-row-cell:empty .table-cell { -fx-border-color: transparent; }
+.vacancy-table .table-cell { -fx-border-color: transparent; -fx-padding: 0 7; }
+.journal-area, .journal-area .content { -fx-background-color: -jw-table; }
+.journal-area { -fx-text-fill: -jw-text; -fx-font-family: monospace; }
+.split-pane { -fx-background-color: -jw-window; -fx-padding: 0; }
+.split-pane > .split-pane-divider { -fx-background-color: -jw-border; -fx-padding: 2; }
+.scroll-bar, .scroll-bar .track { -fx-background-color: -jw-table; }
+.scroll-bar .thumb { -fx-background-color: -jw-border; }
+.scroll-bar .increment-arrow, .scroll-bar .decrement-arrow,
+.menu-button .arrow, .combo-box-base .arrow, .table-view .arrow { -fx-background-color: -jw-muted; }
+.context-menu.theme-light, .context-menu.theme-gray, .context-menu.theme-oled, .list-view.theme-light, .list-view.theme-gray, .list-view.theme-oled, .tooltip.theme-light, .tooltip.theme-gray, .tooltip.theme-oled {
+    -fx-background-color: -jw-surface;
+    -fx-border-color: -jw-border;
+}
+.combo-box-popup > .list-view .list-cell { -fx-background-color: -jw-surface; }
+.menu-item:focused, .combo-box-popup > .list-view .list-cell:filled:selected,
+.combo-box-popup > .list-view .list-cell:filled:hover { -fx-background-color: -jw-selection; }
+.tooltip.theme-light, .tooltip.theme-gray, .tooltip.theme-oled { -fx-text-fill: -jw-text; -fx-padding: 7 9; }
+.app-shell .separator .line { -fx-border-color: -jw-border; }
+.radio-menu-item:checked .radio { -fx-background-color: -jw-focus; }

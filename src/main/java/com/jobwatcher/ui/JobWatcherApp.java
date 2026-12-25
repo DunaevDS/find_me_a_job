@@ -18,6 +18,7 @@ public final class JobWatcherApp extends Application {
     private static volatile Consumer<String> console;
     private MainView view;
     private PollScheduler scheduler;
+    private Runnable removeThemeListener = () -> { };
 
     public static void launchWindow(Path configPath, Consumer<String> consoleLog) {
         console = Objects.requireNonNull(consoleLog);
@@ -34,11 +35,16 @@ public final class JobWatcherApp extends Application {
         var defaults = AppConfig.UiSettings.defaults();
         view = new MainView(configPath, getHostServices()::showDocument);
         stage.setTitle("JobWatcher — поиск вакансий");
-        stage.setScene(new Scene(view.root()));
+        var scene = new Scene(view.root());
+        stage.setScene(scene);
+        Consumer<String> consoleLog = console;
+        removeThemeListener = ThemeSupport.install(scene, message -> {
+            consoleLog.accept(message);
+            view.appendLog(LocalDateTime.now().format(TIMESTAMP) + " " + message);
+        });
         stage.setWidth(defaults.windowWidth());
         stage.setHeight(defaults.windowHeight());
         view.bindWindow(stage);
-        Consumer<String> consoleLog = console;
         scheduler = new PollScheduler(configPath, view::update, message -> {
             var line = LocalDateTime.now().format(TIMESTAMP) + " " + message;
             consoleLog.accept(message);
@@ -53,6 +59,7 @@ public final class JobWatcherApp extends Application {
 
     @Override
     public void stop() {
+        removeThemeListener.run();
         if (scheduler != null) scheduler.close();
         if (view != null) view.close();
     }

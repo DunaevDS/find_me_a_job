@@ -12,7 +12,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
-import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
 
 import static com.jobwatcher.source.SourceSupport.*;
@@ -41,8 +40,11 @@ final class HhMarkup {
                 log.accept(label + ": " + ex.getMessage() + " (" + uri + "); возвращаем собранные вакансии");
                 break;
             }
-            List<Vacancy> vacancies = parseHtml(response.body(), uri.toString(), query, source, template, patterns, card ->
-                    log.accept(label + ": пропущена некорректная вакансия №" + card + " (" + uri + ")"));
+            ParsedPage page = parsePage(response.body(), uri.toString(), query, source, template, patterns);
+            if (page.malformedCount() > 0) {
+                log.accept(label + ": пропущено некорректных карточек: " + page.malformedCount() + " (" + uri + ")");
+            }
+            List<Vacancy> vacancies = page.vacancies();
             // Пустая следующая страница — штатный конец выдачи.
             if (vacancies.isEmpty() && response.statusCode() == 200 && offset == 0) {
                 log.accept(label + ": карточек не найдено — возможно, изменилась вёрстка или блокировка (" + uri + ")");
@@ -55,21 +57,22 @@ final class HhMarkup {
     }
 
     static List<Vacancy> parseHtml(String html, String baseUrl, String query, String source, SourceTemplate template) {
-        return parseHtml(html, baseUrl, query, source, template, MarkupPatterns.from(template), ignored -> { });
+        return parsePage(html, baseUrl, query, source, template, MarkupPatterns.from(template)).vacancies();
     }
 
-    private static List<Vacancy> parseHtml(String html, String baseUrl, String query, String source,
-                                           SourceTemplate template, MarkupPatterns patterns, IntConsumer malformed) {
+    private static ParsedPage parsePage(String html, String baseUrl, String query, String source,
+                                        SourceTemplate template, MarkupPatterns patterns) {
         Map<String, Vacancy> result = new LinkedHashMap<>();
-        int number = 0;
+        int malformedCount = 0;
         for (Element card : template.elements(Jsoup.parse(html, baseUrl), "cardSelector")) {
-            number++;
             Vacancy vacancy = parseCard(card, baseUrl, query, source, template, patterns);
-            if (vacancy == null) malformed.accept(number);
+            if (vacancy == null) malformedCount++;
             else result.putIfAbsent(vacancy.externalId(), vacancy);
         }
-        return List.copyOf(result.values());
+        return new ParsedPage(List.copyOf(result.values()), malformedCount);
     }
+
+    private record ParsedPage(List<Vacancy> vacancies, int malformedCount) { }
 
     private static Vacancy parseCard(Element card, String baseUrl, String query, String source,
                                      SourceTemplate template, MarkupPatterns patterns) {

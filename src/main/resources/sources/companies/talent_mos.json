@@ -1,0 +1,20 @@
+{
+  "listingPath": "/all-vacancies/search.php",
+  "cardSelector": ".hh-vacancies-list-item",
+  "anchorSelector": ".hh-vacancies-list-item__name a[href]",
+  "vacancyPathRegex": "/all-vacancies/vacancy\\.php",
+  "idQueryParameter": "id",
+  "allowedHosts": ["talent.mos.ru"],
+  "queryParameter": "q",
+  "pageParameter": "PAGEN_1",
+  "includeFirstPage": true,
+  "maxPages": 2,
+  "defaultCity": "Москва",
+  "dateFormats": ["dd.MM.uu", "dd.MM.uuuu"],
+  "fields": {
+    "title": ".hh-vacancies-list-item__name a",
+    "company": ".hh-vacancies-list-item__employer",
+    "salary": ".hh-vacancies-list-item__salary",
+    "published": ".hh-vacancies-list-item__date"
+  }
+}

@@ -4,6 +4,7 @@ import com.jobwatcher.config.AppConfig;
 import com.jobwatcher.config.ConfigLoader;
 import com.jobwatcher.model.Vacancy;
 import com.jobwatcher.source.VacancySource;
+import com.jobwatcher.store.VacancyStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -20,6 +21,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -34,6 +37,43 @@ class PollSchedulerTest {
     private final LinkedBlockingQueue<PollScheduler.State> states = new LinkedBlockingQueue<>();
     private final List<String> logs = new CopyOnWriteArrayList<>();
     private final List<String> queries = new CopyOnWriteArrayList<>();
+
+    @Test
+    void setViewedPublishesPersistedFlagsOnlyForCurrentDirectoryWithoutRescheduling() throws Exception {
+        configure("12h", "data", List.of("java"), List.of(site("hh", true)));
+        Path dataDir = temp.resolve("data");
+        Vacancy vacancy = new Vacancy("hh", "1", "Java Developer", "Acme", null, null,
+                null, "https://example.test/1", "java", null, null);
+        List<String> keys = List.of(vacancy.key());
+        var store = new VacancyStore(dataDir);
+        store.merge(List.of(vacancy), Instant.now());
+
+        try (var scheduler = scheduler(Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+            scheduler.markViewed(ready.dataDir(), keys);
+            var viewed = await(state -> state.status().equals("Отмечено просмотренными: 1"));
+            assertFalse(viewed.vacancies().getFirst().isNew());
+            assertEquals(viewed.vacancies(), store.load());
+
+            scheduler.setViewed(temp.resolve("stale-data"), keys, false);
+            // Смена выбора ставит в очередь публикацию после запроса для устаревшего каталога.
+            scheduler.setActiveSelection(Set.of(), null);
+            var unchanged = await(state -> state.activeCategoryIds().isEmpty());
+            assertEquals(viewed.vacancies(), unchanged.vacancies());
+            assertEquals(viewed.vacancies(), store.load());
+            assertFalse(Files.exists(temp.resolve("stale-data")));
+
+            scheduler.setViewed(ready.dataDir(), keys, false);
+            var unread = await(state -> state.status().equals("Отмечено непросмотренными: 1"));
+            assertEquals(ready.vacancies(), unread.vacancies());
+            assertEquals(unread.vacancies(), store.load());
+            assertEquals(ready.nextUpdate(), unread.nextUpdate());
+            assertNull(unread.lastUpdate());
+            assertEquals(1, logs.stream().filter("Отмечено непросмотренными: 1"::equals).count());
+            assertTrue(queries.isEmpty());
+        }
+    }
 
     @Test
     void reloadRetainsUncheckedIdsAndChecksNewOnesInConfigOrder() throws Exception {
@@ -157,6 +197,152 @@ class PollSchedulerTest {
             assertEquals(List.of("java"), queries);
         } finally {
             release.countDown();
+        }
+    }
+
+    @Test
+    void cancelsQueuedRefreshWithoutInterruptingPrecedingCallbackAndCanRefreshFromCompletion() throws Exception {
+        configure("12h", "data", List.of("java"), List.of(site("hh", true)));
+        var readyEntered = new CountDownLatch(1);
+        var releaseReady = new CountDownLatch(1);
+        var schedulerRef = new AtomicReference<PollScheduler>();
+        var callbackFailure = new AtomicReference<Throwable>();
+        try (var scheduler = new PollScheduler(temp.resolve("config.json"), state -> {
+            if (state.status().equals("Готово")) {
+                readyEntered.countDown();
+                try {
+                    assertTrue(releaseReady.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException | AssertionError ex) {
+                    callbackFailure.set(ex);
+                }
+            } else if (!state.running() && state.status().equals("Поиск остановлен")) {
+                schedulerRef.get().setIntervalOverride(Duration.ofHours(2));
+                schedulerRef.get().refreshNow();
+            }
+            states.add(state);
+        }, logs::add, new PollEngine(logs::add, Map.of("hh", recordingSource())))) {
+            schedulerRef.set(scheduler);
+            scheduler.start();
+            assertTrue(readyEntered.await(5, TimeUnit.SECONDS));
+            assertFalse(scheduler.cancelCurrent());
+            scheduler.refreshNow();
+            assertTrue(scheduler.cancelCurrent());
+            assertFalse(scheduler.cancelCurrent());
+            releaseReady.countDown();
+
+            var cancelled = await(state -> state.status().equals("Поиск остановлен"));
+            assertNull(callbackFailure.get());
+            assertFalse(cancelled.running());
+            assertNotNull(cancelled.nextUpdate());
+            assertNull(cancelled.lastUpdate());
+            var refreshed = await(state -> state.status().equals("Обновлено"));
+            assertFalse(refreshed.running());
+            assertEquals(Duration.ofHours(2), refreshed.interval());
+            assertNotNull(refreshed.nextUpdate());
+            assertEquals(List.of("hh:java"), queries);
+        } finally {
+            releaseReady.countDown();
+        }
+    }
+
+    @Test
+    void cancelsInFlightSourceWithoutSavingPartialResultsAndKeepsPreviousUpdate() throws Exception {
+        configure("12h", "data", List.of("java", "support"), List.of(site("hh", true)));
+        var cancelThisRun = new AtomicBoolean();
+        var firstResult = new CountDownLatch(1);
+        var blockedSource = new CountDownLatch(1);
+        var interruptedSource = new CountDownLatch(1);
+        var releaseSource = new CountDownLatch(1);
+        var staleInterrupt = new AtomicBoolean();
+        VacancySource source = (site, query, userAgent) -> {
+            if (!cancelThisRun.get()) return List.of();
+            if (query.equals("java")) {
+                return List.of(new Vacancy("hh", "partial", "Java Developer", "Acme", null, null,
+                        null, "https://example.test/partial", "java", null, null));
+            }
+            blockedSource.countDown();
+            try {
+                if (!releaseSource.await(10, TimeUnit.SECONDS)) throw new IOException("Цикл не разблокирован");
+                return List.of();
+            } catch (InterruptedException ex) {
+                interruptedSource.countDown();
+                throw ex;
+            }
+        };
+        var store = new VacancyStore(temp.resolve("data"));
+        try (var scheduler = new PollScheduler(temp.resolve("config.json"), state -> {
+            if (state.status().equals("Поиск остановлен")) {
+                staleInterrupt.set(Thread.currentThread().isInterrupted());
+            }
+            states.add(state);
+        }, logs::add,
+                new PollEngine(line -> {
+                    logs.add(line);
+                    if (cancelThisRun.get() && line.contains("«java»: найдено 1, после фильтров 1")) {
+                        firstResult.countDown();
+                    }
+                }, Map.of("hh", source)))) {
+            scheduler.start();
+            await(state -> state.nextUpdate() != null);
+            scheduler.refreshNow();
+            var previous = await(state -> state.status().equals("Обновлено"));
+            cancelThisRun.set(true);
+            scheduler.refreshNow();
+            assertTrue(blockedSource.await(5, TimeUnit.SECONDS));
+            assertTrue(firstResult.await(5, TimeUnit.SECONDS));
+            assertTrue(scheduler.cancelCurrent());
+
+            assertTrue(interruptedSource.await(5, TimeUnit.SECONDS));
+            var cancelled = await(state -> state.status().equals("Поиск остановлен"));
+            assertEquals(previous.lastUpdate(), cancelled.lastUpdate());
+            assertEquals(previous.vacancies(), cancelled.vacancies());
+            assertEquals(previous.vacancies(), store.load());
+            assertEquals(1, logs.stream().filter(line -> line.startsWith("Цикл завершён:")).count());
+            assertFalse(cancelled.running());
+            assertNotNull(cancelled.nextUpdate());
+            assertFalse(staleInterrupt.get());
+            assertFalse(scheduler.cancelCurrent());
+
+            cancelThisRun.set(false);
+            scheduler.refreshNow();
+            var refreshed = await(state -> state.status().equals("Обновлено"));
+            assertFalse(refreshed.running());
+            assertEquals(previous.vacancies(), refreshed.vacancies());
+        } finally {
+            releaseSource.countDown();
+        }
+    }
+
+    @Test
+    void cancellationAfterMergeDoesNotInterruptCompletion() throws Exception {
+        configure("12h", "data", List.of("java"), List.of(site("hh", true)));
+        var merged = new CountDownLatch(1);
+        var releaseDelivery = new CountDownLatch(1);
+        VacancySource source = (site, query, userAgent) -> List.of(new Vacancy("hh", "1", "Java Developer",
+                "Acme", null, null, null, "https://example.test/1", "java", null, null));
+        try (var scheduler = new PollScheduler(temp.resolve("config.json"), states::add, logs::add,
+                new PollEngine(line -> {
+                    if (!line.startsWith("Цикл завершён:")) return;
+                    merged.countDown();
+                    try {
+                        assertTrue(releaseDelivery.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException ex) {
+                        throw new AssertionError(ex);
+                    }
+                }, Map.of("hh", source)))) {
+            scheduler.start();
+            await(state -> state.nextUpdate() != null);
+            scheduler.refreshNow();
+            assertTrue(merged.await(5, TimeUnit.SECONDS));
+            assertFalse(scheduler.cancelCurrent());
+            releaseDelivery.countDown();
+
+            var completed = await(state -> state.status().equals("Обновлено"));
+            assertFalse(completed.running());
+            assertEquals(1, completed.vacancies().size());
+            assertEquals(completed.vacancies(), new VacancyStore(temp.resolve("data")).load());
+        } finally {
+            releaseDelivery.countDown();
         }
     }
 
@@ -684,6 +870,98 @@ class PollSchedulerTest {
                   dataDir: data
                 """.formatted(interval));
         return config;
+    }
+
+    @Test
+    void themeIsSavedWithoutPollingOrReschedulingAndSurvivesRestart() throws Exception {
+        Path config = writeYamlConfig("12h");
+        String common = Files.readString(config);
+        Path local = temp.resolve("config.local.yaml");
+        String before = "ui:\n  windowWidth: 950\n  theme: 'light' # оформление\n";
+        Files.writeString(local, before);
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+            scheduler.setTheme("oled");
+
+            var saved = await(state -> state.status().startsWith("Тема оформления: oled"));
+            assertTrue(saved.status().contains("сохранено"));
+            assertEquals("oled", saved.uiSettings().theme());
+            assertEquals(950, saved.uiSettings().windowWidth());
+            assertEquals(ready.nextUpdate(), saved.nextUpdate());
+            assertNull(saved.lastUpdate());
+            assertTrue(queries.isEmpty());
+            assertEquals(common, Files.readString(config));
+            assertEquals(before.replace("light", "oled"), Files.readString(local));
+        }
+
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            assertEquals("oled", await(state -> state.nextUpdate() != null).uiSettings().theme());
+        }
+    }
+
+    @Test
+    void failedYamlThemeSaveKeepsOverrideAcrossReloadUntilNextSuccessfulSave() throws Exception {
+        Path config = writeYamlConfig("12h");
+        String common = Files.readString(config);
+        Path local = temp.resolve("config.local.yaml");
+        String before = "ui: {theme: light}\n";
+        Files.writeString(local, before);
+        try (var scheduler = schedulerFor(config, Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            var ready = await(state -> state.nextUpdate() != null);
+            Files.writeString(config, "ui: [");
+            scheduler.setTheme("gray");
+
+            var fallback = await(state -> state.status().startsWith("Тема оформления: gray"));
+            assertTrue(fallback.status().contains("только до перезапуска"));
+            assertEquals("gray", fallback.uiSettings().theme());
+            assertEquals(ready.nextUpdate(), fallback.nextUpdate());
+            assertEquals(before, Files.readString(local));
+            assertTrue(queries.isEmpty());
+
+            Files.writeString(config, common);
+            scheduler.refreshNow();
+            var firstReload = await(state -> !state.running() && state.lastUpdate() != null);
+            assertEquals("gray", firstReload.uiSettings().theme());
+
+            scheduler.setTheme("oled");
+            var saved = await(state -> state.status().startsWith("Тема оформления: oled"));
+            assertTrue(saved.status().contains("сохранено"));
+            assertEquals("oled", saved.uiSettings().theme());
+
+            Files.writeString(local, before);
+            scheduler.refreshNow();
+            var secondReload = await(state -> !state.running() && state.status().equals("Обновлено"));
+            assertEquals("light", secondReload.uiSettings().theme());
+            assertEquals(List.of("hh:java", "hh:java"), queries);
+        }
+    }
+
+    @Test
+    void legacyJsonThemeIsSessionOnlyAndInvalidRequestLeavesItUnchanged() throws Exception {
+        configure("12h", "data", List.of("java"), List.of(site("hh", true)));
+        Path config = temp.resolve("config.json");
+        String json = Files.readString(config);
+        try (var scheduler = scheduler(Map.of("hh", recordingSource()))) {
+            scheduler.start();
+            assertEquals("light", await(state -> state.nextUpdate() != null).uiSettings().theme());
+            scheduler.setTheme("gray");
+
+            var fallback = await(state -> state.status().startsWith("Тема оформления: gray"));
+            assertTrue(fallback.status().contains("конфиг JSON"));
+            assertEquals("gray", fallback.uiSettings().theme());
+            assertEquals(json, Files.readString(config));
+            assertFalse(Files.exists(temp.resolve("config.local.yaml")));
+            assertTrue(queries.isEmpty());
+
+            scheduler.setTheme("not-a-theme");
+            var rejected = await(state -> state.status().contains("тема не изменена"));
+            assertEquals("gray", rejected.uiSettings().theme());
+            scheduler.refreshNow();
+            assertEquals("gray", await(state -> !state.running() && state.lastUpdate() != null).uiSettings().theme());
+        }
     }
 
     private Path writeLocalPolling() throws IOException {
