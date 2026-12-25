@@ -3,6 +3,7 @@ package com.jobwatcher.core;
 import com.jobwatcher.config.AppConfig;
 import com.jobwatcher.model.Vacancy;
 import com.jobwatcher.notify.WindowsToastNotifier;
+import com.jobwatcher.notify.NotificationDispatcher;
 import com.jobwatcher.source.DreamjobSource;
 import com.jobwatcher.source.GorodrabotSource;
 import com.jobwatcher.source.HabrSource;
@@ -36,6 +37,7 @@ import java.util.function.Consumer;
 public final class PollEngine implements AutoCloseable {
     private final Consumer<String> log;
     private final WindowsToastNotifier notifier;
+    private final NotificationDispatcher dispatcher;
     private final Map<String, VacancySource> sourceOverrides;
     private HttpClient client;
     private Map<String, VacancySource> sources = Map.of();
@@ -50,6 +52,7 @@ public final class PollEngine implements AutoCloseable {
     PollEngine(Consumer<String> log, Map<String, VacancySource> sourceOverrides) {
         this.log = line -> { synchronized (log) { log.accept(line); } };
         notifier = new WindowsToastNotifier(this.log);
+        dispatcher = new NotificationDispatcher(this.log);
         this.sourceOverrides = sourceOverrides == null ? null : Map.copyOf(sourceOverrides);
     }
 
@@ -79,20 +82,30 @@ public final class PollEngine implements AutoCloseable {
 
     public Result poll(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds)
             throws IOException, InterruptedException {
+        return poll(config, activeCategoryIds, activeSourceIds, null);
+    }
+
+    public Result poll(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds,
+                       Collection<String> activeChannelIds) throws IOException, InterruptedException {
         synchronized (this) {
             if (closed || pollingThread != null) throw new IllegalStateException("Опрос недоступен");
             pollingThread = Thread.currentThread();
         }
         try {
-            return pollCycle(config, activeCategoryIds, activeSourceIds);
+            return pollCycle(config, activeCategoryIds, activeSourceIds, activeChannelIds);
         } finally {
             synchronized (this) { pollingThread = null; }
         }
     }
 
-    private Result pollCycle(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds)
+    private Result pollCycle(AppConfig config, Collection<String> activeCategoryIds, Collection<String> activeSourceIds,
+                             Collection<String> activeChannelIds)
             throws IOException, InterruptedException {
         Map<String, VacancySource> adapters = sources(config.http());
+        if (activeChannelIds == null) {
+            config.loadWarnings().forEach(log);
+            config.notifications().delivery().warnings().forEach(log);
+        }
         log.accept("Старт цикла опроса");
         var found = new LinkedHashMap<String, Vacancy>();
         var updates = new ArrayList<Vacancy>();
@@ -162,6 +175,7 @@ public final class PollEngine implements AutoCloseable {
         log.accept("Цикл завершён: уникальных " + vacancies.size() + ", новых " + saved.newlyFound().size()
                 + ", в истории " + saved.vacancies().size() + ", ошибок запросов " + failed);
         if (config.windowsToast() && !saved.newlyFound().isEmpty()) notifier.notifyNew(saved.newlyFound(), config.notifications());
+        saved = dispatcher.deliver(config, store(config), saved, activeChannelIds);
         log.accept("Уникальных по категориям: " + categoryTotals);
         return new Result(vacancies, saved, failed, java.util.Collections.unmodifiableMap(sourceTotals));
     }

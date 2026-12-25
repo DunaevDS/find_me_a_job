@@ -3,3 +3,5 @@
 /dist/
 /data/
 /.idea/csv-editor.xml
+config.local.*
+!config.local.example.yaml

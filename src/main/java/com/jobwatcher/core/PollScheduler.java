@@ -37,6 +37,7 @@ public final class PollScheduler implements AutoCloseable {
     private AppConfig config;
     private Selection categories = new Selection(null, null);
     private Selection sources = new Selection(null, null);
+    private Selection channels = new Selection(null, null);
     private Duration intervalOverride;
     private ScheduledFuture<?> timer;
     private long timerGeneration;
@@ -107,6 +108,17 @@ public final class PollScheduler implements AutoCloseable {
                     + "; источники: " + this.sources.describe();
         }
         log.accept(selection);
+        submit(() -> emit(status));
+    }
+
+    public void setActiveChannels(Set<String> ids) {
+        String selection;
+        synchronized (this) {
+            if (closed) return;
+            channels = channels.select(ids);
+            selection = channels.describe();
+        }
+        log.accept("Каналы уведомлений: " + selection);
         submit(() -> emit(status));
     }
 
@@ -187,10 +199,12 @@ public final class PollScheduler implements AutoCloseable {
             }
             Set<String> cycleCategories;
             Set<String> cycleSources;
+            Set<String> cycleChannels;
             synchronized (this) {
                 if (closed) return;
                 cycleCategories = categories.active();
                 cycleSources = sources.active();
+                cycleChannels = channels.active();
             }
             if (cycleCategories.isEmpty() || cycleSources.isEmpty()) {
                 String reason = cycleCategories.isEmpty()
@@ -202,7 +216,7 @@ public final class PollScheduler implements AutoCloseable {
             }
             emit(warning == null ? "Выполняется опрос…" : warning + " Опрос по сохранённым настройкам…");
             if (closed) return;
-            var result = engine.poll(config, cycleCategories, cycleSources);
+            var result = engine.poll(config, cycleCategories, cycleSources, cycleChannels);
             vacancies = result.saved().vacancies();
             lastUpdate = Instant.now();
             status = result.failed() == 0 ? "Обновлено" : "Обновлено, ошибок запросов: " + result.failed();
@@ -234,7 +248,7 @@ public final class PollScheduler implements AutoCloseable {
             if (config == null) {
                 installConfig(ConfigLoader.defaults(configPath));
             }
-            String warning = "Проблема с config.json: " + ex.getMessage();
+            String warning = "Проблема с " + configPath.getFileName() + ": " + ex.getMessage();
             log.accept(warning);
             return warning;
         }
@@ -243,11 +257,15 @@ public final class PollScheduler implements AutoCloseable {
     private void installConfig(AppConfig loaded) {
         var categoryLabels = loaded.categoryLabels();
         var sourceLabels = engine.sourceLabels(loaded);
+        var delivery = loaded.notifications().delivery();
         synchronized (this) {
             categories = categories.reload(categoryLabels);
             sources = sources.reload(sourceLabels);
+            channels = channels.reload(delivery.channelLabels());
             config = loaded;
         }
+        loaded.loadWarnings().forEach(log);
+        delivery.warnings().forEach(log);
     }
 
     private synchronized boolean reserveRun() {
@@ -296,7 +314,7 @@ public final class PollScheduler implements AutoCloseable {
             if (closed || config == null) return;
             state = new State(effectiveInterval(), lastUpdate, nextUpdate, config.dataDir(), vacancies, status,
                     running, categories.labels(), categories.active(), sources.labels(), sources.active(), intervalOverride,
-                    config.ui());
+                    config.ui(), channels.labels(), channels.active());
         }
         update.accept(state);
     }
@@ -325,7 +343,8 @@ public final class PollScheduler implements AutoCloseable {
                         List<StoredVacancy> vacancies, String status, boolean running,
                         Map<String, String> categoryLabels, Set<String> activeCategoryIds,
                         Map<String, String> sourceLabels, Set<String> activeSourceIds, Duration intervalOverride,
-                        AppConfig.UiSettings uiSettings) { }
+                        AppConfig.UiSettings uiSettings, Map<String, String> channelLabels,
+                        Set<String> activeChannelIds) { }
 
     private record Selection(Map<String, String> labels, Set<String> active) {
         Selection select(Set<String> requested) {

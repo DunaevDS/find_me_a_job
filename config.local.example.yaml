@@ -1,0 +1,26 @@
+# JobWatcher — пример ЛИЧНОГО конфига. Реальных секретов здесь не должно быть.
+# Скопируйте этот файл в config.local.yaml, заполните поля и включите каналы.
+# config.local.yaml игнорируется Git. В нём можно переопределять любые общие настройки.
+# Например: interval: 30m. Списки (sites, categories и т. п.) заменяются целиком.
+# Секреты можно задать строкой или через ${ENV_VAR}.
+
+notifications:
+  delivery:
+    telegram:
+      enabled: false  # true после настройки токена и чата
+      botToken: "${TELEGRAM_BOT_TOKEN}"  # Токен от @BotFather
+      chatIds:
+        - "${TELEGRAM_CHAT_ID}"  # Например "123456789", "@my_channel" или "-1001234567890"
+    email:
+      enabled: false  # true после настройки почты
+      provider: yandex  # yandex | mailru | gmail | custom
+      # Для custom укажите smtpHost и smtpPort; можно также переопределить пресет:
+      # smtpHost: smtp.example.com
+      # smtpPort: 465
+      # security: SSL
+      username: "${SMTP_USERNAME}"  # Например you@yandex.ru
+      password: "${SMTP_PASSWORD}"  # Пароль приложения, не основной пароль
+      from: "${SMTP_FROM}"
+      to:
+        - "${EMAIL_TO}"  # Например recipient@example.com
+      # subjectPrefix: JobWatcher

@@ -51,7 +51,34 @@
     "windowWidth": 1200,
     "windowHeight": 750
   },
-  "notifications": { "windowsToast": true, "toastTimeoutSeconds": 8, "maxToastTitles": 3, "toastMaxLength": 200 },
+  "notifications": {
+    "windowsToast": true,
+    "toastTimeoutSeconds": 8,
+    "maxToastTitles": 3,
+    "toastMaxLength": 200,
+    "delivery": {
+      "batchSize": 20,
+      "telegram": {
+        "enabled": false,
+        "botToken": "${TELEGRAM_BOT_TOKEN}",
+        "chatIds": ["${TELEGRAM_CHAT_ID}"],
+        "apiBase": "https://api.telegram.org",
+        "timeoutSeconds": 15
+      },
+      "email": {
+        "enabled": false,
+        "smtpHost": "smtp.yandex.ru",
+        "smtpPort": 465,
+        "security": "SSL",
+        "username": "${SMTP_USERNAME}",
+        "password": "${SMTP_PASSWORD}",
+        "from": "${SMTP_FROM}",
+        "to": ["${EMAIL_TO}"],
+        "subjectPrefix": "JobWatcher",
+        "timeoutSeconds": 20
+      }
+    }
+  },
   "userAgent": "JobWatcher/1.0 (job-watcher@users.noreply.github.com)",
   "storage": { "dataDir": "data" }
 }

@@ -78,6 +78,7 @@ public final class MainView implements AutoCloseable {
     private final CheckBox onlyNew = new CheckBox("Только новые");
     private final CheckMenuButton categoryBox = new CheckMenuButton("Нет категорий");
     private final CheckMenuButton sourceBox = new CheckMenuButton("Нет источников");
+    private final CheckMenuButton channelBox = new CheckMenuButton("Нет каналов");
     private final ComboBox<IntervalChoice> intervalBox = new ComboBox<>();
     private final Label status = new Label("Статус: ожидание");
     private final Label counts = new Label("Всего: 0 | Новые: 0 | Показано: 0");
@@ -156,7 +157,7 @@ public final class MainView implements AutoCloseable {
 
     private Parent createContent() {
         FlowPane actions = flow(refresh, openConfig, openData, markViewed,
-                labeled("Автообновление:", intervalBox));
+                labeled("Автообновление:", intervalBox), labeled("Уведомления:", channelBox));
         FlowPane filters = flow(labeled("Источники:", sourceBox), labeled("Категории:", categoryBox), onlyNew);
         FlowPane information = flow(counts, interval, lastUpdate, nextUpdate);
 
@@ -199,11 +200,13 @@ public final class MainView implements AutoCloseable {
 
         Tooltip.install(categoryBox, new Tooltip("Показывать и опрашивать только отмеченные категории"));
         Tooltip.install(sourceBox, new Tooltip("Показывать и опрашивать только отмеченные источники"));
+        Tooltip.install(channelBox, new Tooltip("Отправлять уведомления только через отмеченные каналы"));
         categoryBox.addChangeListener(this::applyPollSelection);
         sourceBox.addChangeListener(this::applyPollSelection);
+        channelBox.addChangeListener(this::applyChannelSelection);
         onlyNew.selectedProperty().addListener((property, previous, selected) -> applyFilters());
 
-        intervalBox.setTooltip(new Tooltip("Временный интервал опроса. «Как в конфиге» использует значение из config.json. "
+        intervalBox.setTooltip(new Tooltip("Временный интервал опроса. «Как в конфиге» использует значение из настроек. "
                 + "Выбор не меняет файл и действует до перезапуска приложения."));
         setIntervalOptions(null);
         intervalBox.valueProperty().addListener((property, previous, selected) -> {
@@ -300,10 +303,12 @@ public final class MainView implements AutoCloseable {
             Set<String> previousSources = sourceBox.getSelectedIds();
             categoryBox.setItems(state.categoryLabels());
             sourceBox.setItems(state.sourceLabels());
+            channelBox.setItems(state.channelLabels());
             // Снимки планировщика могут отставать от действий пользователя.
             if (!initialized) {
                 categoryBox.setSelectedIds(state.activeCategoryIds());
                 sourceBox.setSelectedIds(state.activeSourceIds());
+                channelBox.setSelectedIds(state.activeChannelIds());
             }
             boolean filterChanged = !initialized || !previousCategories.equals(categoryBox.getSelectedIds())
                     || !previousSources.equals(sourceBox.getSelectedIds());
@@ -378,6 +383,12 @@ public final class MainView implements AutoCloseable {
         applyFilters();
         runSchedulerAction("Не удалось изменить настройки опроса",
                 current -> current.setActiveSelection(categoryBox.getSelectedIds(), sourceBox.getSelectedIds()));
+    }
+
+    private void applyChannelSelection() {
+        if (applyingSnapshot || closed) return;
+        runSchedulerAction("Не удалось изменить каналы уведомлений",
+                current -> current.setActiveChannels(channelBox.getSelectedIds()));
     }
 
     private void applyFilters() {
@@ -492,6 +503,7 @@ public final class MainView implements AutoCloseable {
         openData.setDisable(dataDir == null);
         categoryBox.setDisable(scheduler == null || !initialized);
         sourceBox.setDisable(scheduler == null || !initialized);
+        channelBox.setDisable(scheduler == null || !initialized || channelBox.getItems().isEmpty());
         intervalBox.setDisable(scheduler == null || !initialized);
     }
 

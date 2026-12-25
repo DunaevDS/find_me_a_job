@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -235,6 +236,130 @@ class VacancyStoreTest {
     }
 
     @Test
+    void storedVacancyCopiesChannelsAndRetainsOldConstructor() {
+        Vacancy v = vacancy("hh", "1", "Java Developer", "Acme", PUBLISHED_1, "q1");
+        var channels = new HashSet<>(Set.of("telegram"));
+        var stored = new StoredVacancy(v, T1, T2, true, channels);
+        channels.add("email");
+
+        assertEquals(Set.of("telegram"), stored.notifiedChannels());
+        assertThrows(UnsupportedOperationException.class, () -> stored.notifiedChannels().add("email"));
+        assertTrue(new StoredVacancy(v, T1, T2, true).notifiedChannels().isEmpty());
+    }
+
+    @Test
+    void markNotifiedPreservesVacanciesAndExportsChannelsSorted() throws IOException {
+        Path dataDir = tempDir.resolve("notifications");
+        VacancyStore store = new VacancyStore(dataDir);
+        Vacancy first = vacancy("hh", "1", "Java Developer", "Acme", PUBLISHED_1, "q1");
+        Vacancy second = vacancy("hh", "2", "DevOps", "Gamma", PUBLISHED_2, "q2");
+        Vacancy third = vacancy("hh", "3", "QA", "Beta", PUBLISHED_2, "q3");
+        store.merge(List.of(first, second, third), T1);
+        store.merge(List.of(first), T2);
+        store.markViewedWithResult(List.of(second.key()));
+
+        var initial = store.markNotified(List.of(second.key(), first.key(), first.key(), "hh:missing"), "telegram");
+        assertEquals(2, initial.markedCount());
+        assertNull(initial.csvWarning());
+        var result = store.markNotified(List.of(first.key()), "email");
+        assertEquals(1, result.markedCount());
+        assertNull(result.csvWarning());
+        assertEquals(List.of(new StoredVacancy(first, T1, T2, true, Set.of("email", "telegram")),
+                new StoredVacancy(second, T1, T1, false, Set.of("telegram")),
+                new StoredVacancy(third, T1, T1, true)), result.vacancies());
+        assertEquals(result.vacancies(), new VacancyStore(dataDir).load());
+
+        JsonNode json = ConfigLoader.mapper().readTree(dataDir.resolve("vacancies.json").toFile());
+        var sorted = ConfigLoader.mapper().createArrayNode().add("email").add("telegram");
+        assertEquals(sorted, json.get(0).get("notifiedChannels"));
+        List<String> rows = Files.readString(dataDir.resolve("vacancies.csv")).lines().toList();
+        assertTrue(rows.get(1).endsWith(";email, telegram"));
+        assertTrue(rows.get(2).endsWith(";telegram"));
+        assertTrue(rows.get(3).endsWith(";"));
+
+        var viewed = store.markViewedWithResult(List.of(first.key()));
+        assertEquals(Set.of("email", "telegram"), viewed.vacancies().getFirst().notifiedChannels());
+        var merged = store.merge(List.of(first), T2);
+        assertEquals(viewed.vacancies(), merged.vacancies());
+        assertEquals(merged.vacancies(), new VacancyStore(dataDir).load());
+    }
+
+    @Test
+    void markNotifiedWithEmptyUnknownOrAlreadyNotifiedKeysDoesNotRewriteFiles() throws IOException {
+        Path dataDir = tempDir.resolve("notify-no-op");
+        VacancyStore store = new VacancyStore(dataDir);
+        Vacancy v = vacancy("hh", "1", "Java Developer", "Acme", PUBLISHED_1, "q1");
+        store.merge(List.of(v), T1);
+        var before = store.markNotified(List.of(v.key()), "telegram").vacancies();
+        Path jsonPath = dataDir.resolve("vacancies.json");
+        Path csvPath = dataDir.resolve("vacancies.csv");
+        FileTime oldTime = FileTime.from(T1);
+        Files.setLastModifiedTime(jsonPath, oldTime);
+        Files.setLastModifiedTime(csvPath, oldTime);
+        FileTime jsonTime = Files.getLastModifiedTime(jsonPath);
+        FileTime csvTime = Files.getLastModifiedTime(csvPath);
+
+        for (List<String> keys : List.of(List.<String>of(), List.of("hh:missing"), List.of(v.key(), v.key()))) {
+            var result = store.markNotified(keys, "telegram");
+
+            assertEquals(0, result.markedCount());
+            assertNull(result.csvWarning());
+            assertEquals(before, result.vacancies());
+            assertEquals(jsonTime, Files.getLastModifiedTime(jsonPath));
+            assertEquals(csvTime, Files.getLastModifiedTime(csvPath));
+        }
+    }
+
+    @Test
+    void markNotifiedPersistsJsonWhenCsvTargetIsBlocked() throws IOException {
+        Path dataDir = tempDir.resolve("notify-blocked-csv");
+        VacancyStore store = new VacancyStore(dataDir);
+        Vacancy v = vacancy("hh", "1", "Java Developer", "Acme", PUBLISHED_1, "q1");
+        store.merge(List.of(v), T1);
+        Path csvPath = dataDir.resolve("vacancies.csv");
+        Files.delete(csvPath);
+        Files.createDirectory(csvPath);
+        Files.writeString(csvPath.resolve("keep.txt"), "busy");
+
+        var result = store.markNotified(List.of(v.key()), "telegram");
+
+        assertEquals(1, result.markedCount());
+        assertNotNull(result.csvWarning());
+        assertEquals(List.of(new StoredVacancy(v, T1, T1, true, Set.of("telegram"))), result.vacancies());
+        assertEquals(result.vacancies(), new VacancyStore(dataDir).load());
+        assertEquals("busy", Files.readString(csvPath.resolve("keep.txt")));
+    }
+
+    @Test
+    void concurrentMarkNotifiedFromDifferentInstancesKeepsBothChannels() throws Exception {
+        Path dataDir = tempDir.resolve("notify-concurrent");
+        VacancyStore first = new VacancyStore(dataDir);
+        VacancyStore second = new VacancyStore(dataDir);
+        Vacancy v = vacancy("hh", "1", "Java Developer", "Acme", PUBLISHED_1, "q1");
+        first.merge(List.of(v), T1);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            var email = pool.submit(() -> {
+                assertTrue(start.await(10, TimeUnit.SECONDS));
+                return first.markNotified(List.of(v.key()), "email");
+            });
+            var telegram = pool.submit(() -> {
+                assertTrue(start.await(10, TimeUnit.SECONDS));
+                return second.markNotified(List.of(v.key()), "telegram");
+            });
+            start.countDown();
+            assertEquals(1, email.get(10, TimeUnit.SECONDS).markedCount());
+            assertEquals(1, telegram.get(10, TimeUnit.SECONDS).markedCount());
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+
+        assertEquals(Set.of("email", "telegram"), first.load().getFirst().notifiedChannels());
+    }
+
+    @Test
     void writesJsonFieldsAndCsvWithBomAndSemanticFlags() throws Exception {
         Path dataDir = tempDir.resolve("data");
         VacancyStore store = new VacancyStore(dataDir, "backend", Map.of("backend", "Бэкенд", "java", "Java вакансии"));
@@ -268,6 +393,7 @@ class VacancyStoreTest {
         assertEquals(now.toString(), item.get("firstSeenAt").asText());
         assertEquals(now.toString(), item.get("lastSeenAt").asText());
         assertTrue(item.get("isNew").asBoolean());
+        assertEquals(ConfigLoader.mapper().createArrayNode(), item.get("notifiedChannels"));
 
         byte[] csvBytes = Files.readAllBytes(csvPath);
         assertTrue(csvBytes.length > 3);
@@ -277,11 +403,11 @@ class VacancyStoreTest {
         String csv = new String(csvBytes, 3, csvBytes.length - 3, StandardCharsets.UTF_8);
         List<String> lines = csv.lines().toList();
         assertEquals(2, lines.size());
-        assertEquals(13, lines.get(0).split(";", -1).length);
-        assertTrue(lines.get(0).startsWith("Источник;Категория;Новое;"));
+        assertEquals("Источник;Категория;Новое;Название;Компания;Зарплата;Город;Дата публикации;Запрос;"
+                + "Уровень;Ссылка;Впервые найдено;Последний раз найдено;Отправлено в", lines.get(0));
         String expectedRow = String.join(";", "hh", "Java вакансии", "Да", "Java Developer", "Acme",
                 "100 000 RUB", "Moscow", PUBLISHED_1.toString(), "q1", "middle",
-                "https://example.test/hh/123", now.toString(), now.toString());
+                "https://example.test/hh/123", now.toString(), now.toString(), "");
         assertEquals(expectedRow, lines.get(1));
 
         try (var files = Files.list(dataDir)) {
@@ -300,7 +426,8 @@ class VacancyStoreTest {
         var mapper = ConfigLoader.mapper();
         var records = mapper.createArrayNode();
         records.add(mapper.readTree(recordJson("hh:1", "hh", "1")));
-        records.add(((ObjectNode) mapper.readTree(recordJson("hh:2", "hh", "2"))).putNull("category"));
+        records.add(((ObjectNode) mapper.readTree(recordJson("hh:2", "hh", "2")))
+                .putNull("category").putNull("notifiedChannels"));
         records.add(((ObjectNode) mapper.readTree(recordJson("hh:3", "hh", "3"))).put("category", " \t"));
         records.add(((ObjectNode) mapper.readTree(recordJson("hh:4", "hh", "4"))).put("category", "retired"));
         String legacyJson = mapper.writeValueAsString(records);
@@ -312,7 +439,7 @@ class VacancyStoreTest {
         List<String> expectedCategories = List.of("backend", "backend", "backend", "retired");
         assertEquals(expectedCategories, loaded.stream().map(item -> item.vacancy().category()).toList());
         assertTrue(loaded.stream().allMatch(item -> item.isNew() && T1.equals(item.firstSeenAt())
-                && T1.equals(item.lastSeenAt())));
+                && T1.equals(item.lastSeenAt()) && item.notifiedChannels().isEmpty()));
         assertEquals(legacyJson, Files.readString(jsonPath));
 
         Vacancy update = vacancy("hh", "1", "Updated", "Acme", PUBLISHED_2, "q1").withCategory("qa");
@@ -545,6 +672,7 @@ class VacancyStoreTest {
             Files.writeString(jsonPath, content, StandardCharsets.UTF_8);
             assertThrows(IOException.class, store::load, content);
             assertThrows(IOException.class, () -> store.markViewedWithResult(List.of()), content);
+            assertThrows(IOException.class, () -> store.markNotified(List.of(), "email"), content);
             assertThrows(IOException.class,
                     () -> store.merge(List.of(vacancy("hh", "99", "Java", "Acme", PUBLISHED_1, "q")), T1), content);
         }

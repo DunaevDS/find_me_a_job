@@ -1,0 +1,85 @@
+# JobWatcher — общий конфиг: можно коммитить.
+# Личные данные задавайте в config.local.yaml (пример: config.local.example.yaml).
+# Отступы — пробелами. Строки с YAML-спецсимволами заключайте в кавычки.
+
+interval: 12h  # Например: 30m, 2h, 1d
+runOnStart: true
+levelWords: [junior, middle, senior, lead, intern, джун, мидл, сеньор, стажер, стажёр, ведущий]
+categories:
+  - id: java
+    label: Java-разработчик
+    queries:
+      - {text: "middle java разработчик", expandLevels: true}
+    includeKeywords: [java, jvm, джава]
+    excludeKeywords: [qa, aqa, qaa, sdet, тестировщик, тестирование, тестированию]
+  - id: support
+    label: Техподдержка L3
+    queries:
+      - {text: "инженер технической поддержки L3", expandLevels: false}
+      - {text: "техническая поддержка L3", expandLevels: false}
+      - {text: "L3 support engineer", expandLevels: false}
+    includeKeywords: ["*support*", "*поддержк*", "*техподдержк*", l3, "level 3", "3rd line", "3 линия", "3-я линия", "третья линия"]
+    excludeKeywords: [qa, aqa, qaa, sdet, тестировщик, тестирование, тестированию, l1, l2, "1 линия", "2 линия", "1-я линия", "2-я линия", "первая линия", "вторая линия", стажер, стажёр, intern, junior]
+
+sites:
+  - {type: hh, enabled: true, url: "https://tyumen.hh.ru/", area: Тюмень, areaId: 95, maxPages: 2}
+  - {type: habr, enabled: true, url: "https://career.habr.com", maxPages: 2}
+  - {type: trudvsem, enabled: true, url: "https://trudvsem.ru/", region: "7200000000000", maxPages: 1, timeoutSeconds: 90}
+  - {type: zarplata, enabled: true, url: "https://tyumen.zarplata.ru/", maxPages: 2}
+  - {type: superjob, enabled: true, url: "https://tyumen.superjob.ru/", city: Тюмень, maxPages: 2}
+  - {type: gorodrabot, enabled: true, url: "https://tumen.gorodrabot.ru/", maxPages: 2}
+  - {type: avito, enabled: false, url: "https://www.avito.ru/tyumen/vakansii"}
+  - {type: hirehi, enabled: true, url: "https://hirehi.ru/", maxPages: 2}
+  - {type: dreamjob, enabled: true, url: "https://dreamjob.ru/", maxPages: 1}
+  - {type: workaem, enabled: true, url: "https://www.workaem.com/", maxPages: 2}
+  - {type: vacario, enabled: true, url: "https://vacario.ru/", maxPages: 2}
+
+filters:
+  excludeCompanies: []
+http:
+  defaultTimeoutSeconds: 20
+  browserUserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+  retries: 0
+  retryDelayMs: 500
+  maxResponseBytes: 20971520
+  hhApiPauseSeconds: 600
+polling:
+  concurrency: 4
+ui:
+  intervalOptionsMinutes: [15, 30, 60, 120, 180, 360, 720, 1440]
+  logMaxLines: 200
+  windowWidth: 1200
+  windowHeight: 750
+
+# Выберите provider в личном конфиге. SSL | STARTTLS | NONE.
+emailProviders:
+  yandex:  # Пароль приложения в Яндекс ID
+    smtpHost: smtp.yandex.ru
+    smtpPort: 465
+    security: SSL
+  mailru:  # Пароль для внешних приложений Mail.ru
+    smtpHost: smtp.mail.ru
+    smtpPort: 465
+    security: SSL
+  gmail:  # App Password, если доступен для аккаунта с 2FA
+    smtpHost: smtp.gmail.com
+    smtpPort: 587
+    security: STARTTLS
+
+notifications:
+  windowsToast: true
+  toastTimeoutSeconds: 8
+  maxToastTitles: 3
+  toastMaxLength: 200
+  delivery:
+    batchSize: 20  # Вакансий в одном сообщении/письме
+    telegram:
+      apiBase: https://api.telegram.org
+      timeoutSeconds: 15
+    email:
+      subjectPrefix: JobWatcher
+      timeoutSeconds: 20
+
+userAgent: "JobWatcher/1.0 (job-watcher@users.noreply.github.com)"
+storage:
+  dataDir: data  # Относительно общего конфига

@@ -1,6 +1,8 @@
 package com.jobwatcher.store;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.jobwatcher.config.ConfigLoader;
@@ -30,7 +32,7 @@ import java.util.Set;
 
 public final class VacancyStore {
     private static final String CSV_HEADER = "Источник;Категория;Новое;Название;Компания;Зарплата;Город;"
-            + "Дата публикации;Запрос;Уровень;Ссылка;Впервые найдено;Последний раз найдено";
+            + "Дата публикации;Запрос;Уровень;Ссылка;Впервые найдено;Последний раз найдено;Отправлено в";
     private static final TypeReference<List<PersistedVacancy>> JSON_TYPE = new TypeReference<>() {};
     private static final Object[] JVM_LOCKS = new Object[64];
 
@@ -113,7 +115,7 @@ public final class VacancyStore {
                 Instant lastSeen = previous.lastSeenAt();
                 Instant latest = lastSeen != null && lastSeen.isAfter(now) ? lastSeen : now;
                 vacancies.put(key, new StoredVacancy(mergeFields(old, vacancy), previous.firstSeenAt(), latest,
-                        previous.isNew()));
+                        previous.isNew(), previous.notifiedChannels()));
             }
         }
 
@@ -132,7 +134,8 @@ public final class VacancyStore {
             int markedCount = 0;
             for (StoredVacancy stored : current) {
                 if (stored.isNew() && selectedKeys.contains(stored.vacancy().key())) {
-                    viewed.add(new StoredVacancy(stored.vacancy(), stored.firstSeenAt(), stored.lastSeenAt(), false));
+                    viewed.add(new StoredVacancy(stored.vacancy(), stored.firstSeenAt(), stored.lastSeenAt(), false,
+                            stored.notifiedChannels()));
                     markedCount++;
                 } else {
                     viewed.add(stored);
@@ -142,6 +145,35 @@ public final class VacancyStore {
 
             List<StoredVacancy> updated = List.copyOf(viewed);
             return new MarkViewedResult(updated, markedCount, save(dir, updated));
+        });
+    }
+
+    public MarkNotifiedResult markNotified(Collection<String> keys, String channelId) throws IOException {
+        Set<String> selectedKeys = Set.copyOf(keys);
+        if (isBlank(channelId)) {
+            throw new IllegalArgumentException("channelId не должен быть пустым");
+        }
+        return withLock(dir -> {
+            List<StoredVacancy> current = loadUnlocked(dir);
+            if (selectedKeys.isEmpty()) return new MarkNotifiedResult(current, 0, null);
+
+            var notified = new ArrayList<StoredVacancy>(current.size());
+            int markedCount = 0;
+            for (StoredVacancy stored : current) {
+                if (selectedKeys.contains(stored.vacancy().key()) && !stored.notifiedChannels().contains(channelId)) {
+                    var channels = new LinkedHashSet<>(stored.notifiedChannels());
+                    channels.add(channelId);
+                    notified.add(new StoredVacancy(stored.vacancy(), stored.firstSeenAt(), stored.lastSeenAt(),
+                            stored.isNew(), channels));
+                    markedCount++;
+                } else {
+                    notified.add(stored);
+                }
+            }
+            if (markedCount == 0) return new MarkNotifiedResult(current, 0, null);
+
+            List<StoredVacancy> updated = List.copyOf(notified);
+            return new MarkNotifiedResult(updated, markedCount, save(dir, updated));
         });
     }
 
@@ -239,9 +271,14 @@ public final class VacancyStore {
                 String categoryLabel = categoryLabels.getOrDefault(vacancy.category(), vacancy.category());
                 writeCsvRow(writer, vacancy.source(), categoryLabel, stored.isNew() ? "Да" : "Нет", vacancy.title(),
                         vacancy.company(), vacancy.salary(), vacancy.city(), vacancy.publishedAt(), vacancy.query(),
-                        vacancy.level(), vacancy.url(), stored.firstSeenAt(), stored.lastSeenAt());
+                        vacancy.level(), vacancy.url(), stored.firstSeenAt(), stored.lastSeenAt(),
+                        String.join(", ", sortedChannels(stored)));
             }
         }
+    }
+
+    private static List<String> sortedChannels(StoredVacancy stored) {
+        return stored.notifiedChannels().stream().sorted().toList();
     }
 
     private static void writeCsvRow(BufferedWriter writer, Object... cells) throws IOException {
@@ -286,21 +323,26 @@ public final class VacancyStore {
     /** csvWarning равен null, если CSV успешно обновлён или не требовал обновления. */
     public record MarkViewedResult(List<StoredVacancy> vacancies, int markedCount, String csvWarning) {}
 
+    /** csvWarning равен null, если CSV успешно обновлён или не требовал обновления. */
+    public record MarkNotifiedResult(List<StoredVacancy> vacancies, int markedCount, String csvWarning) {}
+
     private record PersistedVacancy(String key, String source, String externalId, String title, String company, String salary,
                                     String city, Instant publishedAt, String url, String query, String level,
                                     String skills, Instant firstSeenAt, Instant lastSeenAt,
-                                    @JsonProperty("isNew") boolean isNew, String category) {
+                                    @JsonProperty("isNew") boolean isNew, String category,
+                                    @JsonSetter(contentNulls = Nulls.FAIL) List<String> notifiedChannels) {
         static PersistedVacancy fromStored(StoredVacancy stored) {
             Vacancy vacancy = stored.vacancy();
             return new PersistedVacancy(vacancy.key(), vacancy.source(), vacancy.externalId(), vacancy.title(), vacancy.company(),
                     vacancy.salary(), vacancy.city(), vacancy.publishedAt(), vacancy.url(), vacancy.query(),
                     vacancy.level(), vacancy.skills(), stored.firstSeenAt(), stored.lastSeenAt(), stored.isNew(),
-                    vacancy.category());
+                    vacancy.category(), sortedChannels(stored));
         }
 
         StoredVacancy toStored(String defaultCategory) {
             return new StoredVacancy(new Vacancy(source, externalId, title, company, salary, city, publishedAt, url,
-                    query, level, skills, keepIfBlank(category, defaultCategory)), firstSeenAt, lastSeenAt, isNew);
+                    query, level, skills, keepIfBlank(category, defaultCategory)), firstSeenAt, lastSeenAt, isNew,
+                    notifiedChannels == null ? Set.of() : Set.copyOf(notifiedChannels));
         }
     }
 }

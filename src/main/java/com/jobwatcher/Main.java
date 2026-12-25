@@ -29,6 +29,7 @@ public final class Main {
             options = Options.parse(args);
             if (options.help()) {
                 System.out.println("JobWatcher: java [-Djobwatcher.config=путь] -jar job-watcher-1.0.0.jar [--once] [--config путь] [--help]");
+                System.out.println("Настройки: config.yaml и необязательный config.local.yaml рядом с ним; legacy .json читается без личного файла.");
                 return;
             }
             config = ConfigLoader.resolve(options.config());

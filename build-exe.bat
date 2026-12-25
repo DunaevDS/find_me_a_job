@@ -17,5 +17,6 @@ if exist "dist\JobWatcher" (
 if not exist "target\jpackage-input" mkdir "target\jpackage-input"
 copy /y "target\job-watcher-1.0.0.jar" "target\jpackage-input\" >nul || exit /b 1
 "%JAVA_HOME%\bin\jpackage.exe" --type app-image --input "target\jpackage-input" --dest "dist" --name JobWatcher --app-version 1.0.0 --main-jar job-watcher-1.0.0.jar --main-class com.jobwatcher.Main --add-modules java.se,jdk.crypto.ec,jdk.unsupported || exit /b 1
-copy /y "config.json" "dist\JobWatcher\app\config.json" >nul || exit /b 1
+copy /y "config.yaml" "dist\JobWatcher\app\config.yaml" >nul || exit /b 1
+copy /y "config.local.example.yaml" "dist\JobWatcher\app\config.local.example.yaml" >nul || exit /b 1
 echo Built dist\JobWatcher\JobWatcher.exe

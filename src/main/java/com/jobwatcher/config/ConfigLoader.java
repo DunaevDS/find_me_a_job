@@ -1,30 +1,64 @@
 package com.jobwatcher.config;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.core.io.IOContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactoryBuilder;
+import com.fasterxml.jackson.dataformat.yaml.YAMLParser;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.yaml.snakeyaml.LoaderOptions;
+import org.yaml.snakeyaml.error.YAMLException;
+import org.yaml.snakeyaml.events.AliasEvent;
+import org.yaml.snakeyaml.events.CollectionStartEvent;
+import org.yaml.snakeyaml.events.Event;
+import org.yaml.snakeyaml.events.NodeEvent;
+import org.yaml.snakeyaml.events.ScalarEvent;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ConfigLoader {
     private static final Set<String> SUPPORTED_TYPES = Set.of("hh", "habr", "trudvsem", "zarplata", "superjob",
             "gorodrabot", "hirehi", "dreamjob", "workaem", "vacario");
-    private static final String DEFAULT_RESOURCE = "/default-config.json";
+    private static final String DEFAULT_YAML = "/default-config.yaml";
+    private static final String DEFAULT_JSON = "/default-config.json";
+    private static final String LOCAL_YAML = "config.local.yaml";
+    private static final String LOCAL_EXAMPLE = "config.local.example.yaml";
     private static final Pattern INTERVAL = Pattern.compile("([0-9]+)([smhd])");
+    private static final Pattern ENV_REFERENCE = Pattern.compile("\\$\\{(?:env:)?([A-Za-z_][A-Za-z0-9_]*)}");
     private static final String USER_AGENT = "JobWatcher/1.0 (job-watcher@users.noreply.github.com)";
     private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JavaTimeModule())
             .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
             .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final YAMLFactory YAML = safeYamlFactory();
 
     private ConfigLoader() { }
 
@@ -34,43 +68,190 @@ public final class ConfigLoader {
         if (explicit != null) return absolute(explicit);
         String property = System.getProperty("jobwatcher.config");
         if (property != null && !property.isBlank()) return absolute(Path.of(property));
-        Path local = absolute(Path.of("config.json"));
+        Path local = absolute(Path.of("config.yaml"));
         if (Files.exists(local)) return local;
+        Path jarDir = null;
         try {
             Path code = Path.of(ConfigLoader.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            if (Files.isRegularFile(code)) {
-                Path beside = code.resolveSibling("config.json");
-                if (Files.exists(beside)) return beside;
-            }
+            if (Files.isRegularFile(code)) jarDir = code.getParent();
         } catch (Exception ignored) {
             // В режиме IDE конфиг создаётся в рабочей папке.
         }
+        if (jarDir != null && Files.exists(jarDir.resolve("config.yaml"))) return jarDir.resolve("config.yaml");
+        Path legacy = local.resolveSibling("config.json");
+        if (Files.exists(legacy)) return legacy;
+        if (jarDir != null && Files.exists(jarDir.resolve("config.json"))) return jarDir.resolve("config.json");
         return local;
     }
 
     public static AppConfig load(Path path) throws IOException {
+        return load(path, System::getenv);
+    }
+
+    public static AppConfig load(Path path, Function<String, String> envResolver) throws IOException {
         path = absolute(path);
+        boolean yaml = isYaml(path);
+        String syntaxError = "Некорректный конфиг: проверьте синтаксис " + (yaml ? "YAML" : "JSON") + " и корневой объект";
         if (Files.notExists(path)) {
             Files.createDirectories(path.getParent());
-            try (var stream = ConfigLoader.class.getResourceAsStream(DEFAULT_RESOURCE)) {
-                if (stream == null) throw new IOException("Отсутствует встроенный пример config.json");
-                Files.copy(stream, path);
-            }
+            if (yaml) copyLocalExample(path.resolveSibling(LOCAL_EXAMPLE));
+            try (var stream = resource(yaml ? DEFAULT_YAML : DEFAULT_JSON)) { Files.copy(stream, path); }
             throw new IOException("Создан пример конфига: " + path + ". Проверьте настройки и повторите запуск или нажмите «Refresh».");
         }
+        ObjectNode tree;
         try (var stream = Files.newInputStream(path)) {
-            return convert(MAPPER.readValue(stream, RawConfig.class), path);
-        } catch (IllegalArgumentException ex) {
-            throw new IOException("Некорректный конфиг: " + ex.getMessage(), ex);
+            tree = readTree(stream, yaml, syntaxError, false);
         }
+        if (!yaml) return bind(tree, path, envResolver, List.of(), "");
+
+        Path local = path.resolveSibling(LOCAL_YAML);
+        if (path.equals(local)) return bind(tree, path, envResolver, List.of(), "");
+        ObjectNode overlay;
+        try (var stream = Files.newInputStream(local)) {
+            overlay = readTree(stream, true, "Некорректный конфиг " + LOCAL_YAML + ": проверьте синтаксис YAML и корневой объект", true);
+        } catch (NoSuchFileException ex) {
+            return bind(tree, path, envResolver, List.of("Файл " + LOCAL_YAML + " не найден; используются настройки общего конфига"), "");
+        } catch (IOException ex) {
+            // Не передаём сообщение и cause: YAML может содержать секреты.
+            throw new IOException("Не удалось загрузить " + LOCAL_YAML + ": проверьте доступ, синтаксис YAML и структуру полей");
+        }
+        merge(tree, overlay);
+        return bind(tree, path, envResolver, List.of(), " (общий конфиг и " + LOCAL_YAML + ")");
     }
 
     public static AppConfig defaults(Path path) throws IOException {
-        try (var stream = ConfigLoader.class.getResourceAsStream(DEFAULT_RESOURCE)) {
-            if (stream == null) throw new IOException("Отсутствует встроенный пример config.json");
-            return convert(MAPPER.readValue(stream, RawConfig.class), absolute(path));
+        try (var stream = resource(DEFAULT_YAML)) {
+            var tree = readTree(stream, true, "Некорректный встроенный конфиг YAML", false);
+            return bind(tree, absolute(path), System::getenv, List.of(), "");
         }
     }
+
+    private static InputStream resource(String name) throws IOException {
+        var stream = ConfigLoader.class.getResourceAsStream(name);
+        if (stream == null) throw new IOException("Отсутствует встроенный ресурс " + name);
+        return stream;
+    }
+
+    private static void copyLocalExample(Path path) throws IOException {
+        if (Files.exists(path)) return;
+        try (var stream = resource("/" + LOCAL_EXAMPLE)) {
+            Files.copy(stream, path);
+        } catch (FileAlreadyExistsException ignored) {
+            // Другой процесс уже скопировал пример.
+        }
+    }
+
+    private static boolean isYaml(Path path) {
+        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        return name.endsWith(".yaml") || name.endsWith(".yml");
+    }
+
+    private static ObjectNode readTree(InputStream stream, boolean yaml, String error, boolean allowEmpty) throws IOException {
+        try {
+            JsonNode node;
+            if (yaml) {
+                try (var parser = YAML.createParser(new InputStreamReader(stream, StandardCharsets.UTF_8.newDecoder()))) {
+                    if (allowEmpty && parser.nextToken() == null) return MAPPER.createObjectNode();
+                    node = MAPPER.readTree(parser);
+                }
+            } else {
+                node = MAPPER.readTree(stream);
+            }
+            if (node instanceof ObjectNode object) return object;
+        } catch (IOException | YAMLException | IllegalArgumentException ex) {
+            // Jackson/SnakeYAML могут включать исходный текст в сообщение и cause.
+            throw new IOException(error);
+        }
+        throw new IOException(error);
+    }
+
+    private static YAMLFactory safeYamlFactory() {
+        var options = new LoaderOptions();
+        options.setCodePointLimit(1_048_576);
+        options.setAllowDuplicateKeys(false);
+        return new SafeYamlFactory(YAMLFactory.builder().loaderOptions(options)
+                .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                .disable(StreamReadFeature.INCLUDE_SOURCE_IN_LOCATION)
+                .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(64).build()));
+    }
+
+    private static final class SafeYamlFactory extends YAMLFactory {
+        private SafeYamlFactory(YAMLFactoryBuilder builder) { super(builder); }
+
+        @Override
+        protected YAMLParser _createParser(Reader reader, IOContext context) {
+            return new YAMLParser(context, _parserFeatures, _yamlParserFeatures, _loaderOptions, _objectCodec, reader) {
+                @Override
+                protected Event getEvent() {
+                    Event event = super.getEvent();
+                    // JSON-совместимое подмножество YAML: без тегов, ссылок и якорей.
+                    if (event instanceof AliasEvent || event instanceof NodeEvent node && node.getAnchor() != null
+                            || event instanceof CollectionStartEvent collection && collection.getTag() != null
+                            || event instanceof ScalarEvent scalar && scalar.getTag() != null) {
+                        throw new YAMLException("Теги, ссылки и якоря YAML не поддерживаются");
+                    }
+                    return event;
+                }
+            };
+        }
+    }
+
+    private static void merge(ObjectNode base, ObjectNode overlay) {
+        overlay.fields().forEachRemaining(field -> {
+            if (base.get(field.getKey()) instanceof ObjectNode baseObject && field.getValue() instanceof ObjectNode overlayObject) {
+                merge(baseObject, overlayObject);
+            } else {
+                base.set(field.getKey(), field.getValue());
+            }
+        });
+    }
+
+    private static AppConfig bind(ObjectNode tree, Path path, Function<String, String> envResolver,
+                                  List<String> warnings, String context) throws IOException {
+        var env = new EnvExpansion(Objects.requireNonNull(envResolver));
+        try {
+            return convert(MAPPER.treeToValue(env.expand(tree), RawConfig.class), path, warnings);
+        } catch (JsonProcessingException ex) {
+            throw new IOException("Некорректный конфиг: проверьте типы значений" + context);
+        } catch (EnvResolutionException ex) {
+            throw new IOException("Некорректный конфиг: не удалось прочитать переменные окружения" + context);
+        } catch (IllegalArgumentException ex) {
+            throw new IOException("Некорректный конфиг: проверьте значения полей и переменных окружения" + context);
+        }
+    }
+
+    private static final class EnvExpansion {
+        private final Function<String, String> resolver;
+
+        private EnvExpansion(Function<String, String> resolver) { this.resolver = resolver; }
+
+        private JsonNode expand(JsonNode value) {
+            if (value instanceof ObjectNode object) {
+                object.fields().forEachRemaining(field -> field.setValue(expand(field.getValue())));
+            } else if (value instanceof ArrayNode array) {
+                for (int i = 0; i < array.size(); i++) array.set(i, expand(array.get(i)));
+            } else if (value != null && value.isTextual()) {
+                String text = value.textValue();
+                if (text.contains("${")) return TextNode.valueOf(expand(text));
+            }
+            return value;
+        }
+
+        private String expand(String text) {
+            Matcher matcher = ENV_REFERENCE.matcher(text);
+            return matcher.replaceAll(match -> {
+                String value;
+                try {
+                    value = resolver.apply(match.group(1));
+                } catch (RuntimeException ex) {
+                    throw new EnvResolutionException();
+                }
+                return Matcher.quoteReplacement(value == null ? "" : value);
+            });
+        }
+    }
+
+    private static final class EnvResolutionException extends RuntimeException { }
 
     public static Duration parseInterval(String interval, Long minutes) {
         try {
@@ -99,8 +280,7 @@ public final class ConfigLoader {
         return duration;
     }
 
-    private static AppConfig convert(RawConfig raw, Path path) {
-        if (raw == null) throw new IllegalArgumentException("ожидается объект JSON");
+    private static AppConfig convert(RawConfig raw, Path path, List<String> warnings) {
         var ids = new java.util.HashSet<String>();
         List<AppConfig.Category> categories = list(raw.categories()).stream().map(category -> {
             String id = category.id();
@@ -140,14 +320,14 @@ public final class ConfigLoader {
         RawFilters filters = raw.filters();
         String dir = raw.storage() == null ? null : raw.storage().dataDir();
         Path dataDir = path.getParent().resolve(blankDefault(dir, "data")).normalize();
-        var notices = notificationSettings(raw.notifications());
+        var notices = notificationSettings(raw.notifications(), raw.emailProviders());
         return new AppConfig(parseInterval(raw.interval(), raw.intervalMinutes()), on(raw.runOnStart()), queries,
                 raw.levelWords() == null ? defaultLevelWords() : list(raw.levelWords()), sites,
                 filters == null ? new AppConfig.Filters(List.of(), List.of(), List.of()) : new AppConfig.Filters(
                         list(filters.includeKeywords()), list(filters.excludeKeywords()), list(filters.excludeCompanies())),
                 notices.windowsToast(), blankDefault(raw.userAgent(), USER_AGENT), dataDir, categories,
                 httpSettings(raw.http()), new AppConfig.PollingSettings(bounded("polling.concurrency",
-                raw.polling() == null ? null : raw.polling().concurrency(), 4, 1, 64)), uiSettings(raw.ui()), notices);
+                 raw.polling() == null ? null : raw.polling().concurrency(), 4, 1, 64)), uiSettings(raw.ui()), notices, warnings);
     }
 
     private static List<String> defaultLevelWords() {
@@ -157,12 +337,12 @@ public final class ConfigLoader {
     private static final class DefaultLevelWords {
         private static final List<String> VALUE = load();
         private static List<String> load() {
-            try (var stream = ConfigLoader.class.getResourceAsStream(DEFAULT_RESOURCE)) {
-                if (stream != null) return List.copyOf(list(MAPPER.readValue(stream, RawConfig.class).levelWords()));
+            try (var stream = resource(DEFAULT_YAML)) {
+                var tree = readTree(stream, true, "Некорректный встроенный конфиг YAML", false);
+                return List.copyOf(list(MAPPER.treeToValue(tree, RawConfig.class).levelWords()));
             } catch (IOException ex) {
                 throw new IllegalStateException("Не удалось прочитать встроенный конфиг", ex);
             }
-            return List.of("junior", "middle", "senior", "lead");
         }
     }
 
@@ -194,12 +374,94 @@ public final class ConfigLoader {
                 bounded("ui.windowHeight", raw.windowHeight(), defaults.windowHeight(), 400, 4000));
     }
 
-    private static AppConfig.NotificationSettings notificationSettings(RawNotifications raw) {
+    private static AppConfig.NotificationSettings notificationSettings(RawNotifications raw, Map<String, JsonNode> providers) {
         if (raw == null) return new AppConfig.NotificationSettings(true, 8, 3, 200);
         return new AppConfig.NotificationSettings(on(raw.windowsToast()),
                 bounded("notifications.toastTimeoutSeconds", raw.toastTimeoutSeconds(), 8, 1, 300),
                 bounded("notifications.maxToastTitles", raw.maxToastTitles(), 3, 1, 50),
-                bounded("notifications.toastMaxLength", raw.toastMaxLength(), 200, 1, 4000));
+                bounded("notifications.toastMaxLength", raw.toastMaxLength(), 200, 1, 4000), deliverySettings(raw.delivery(), providers));
+    }
+
+    private static AppConfig.DeliverySettings deliverySettings(RawDelivery raw, Map<String, JsonNode> providers) {
+        var defaults = AppConfig.DeliverySettings.defaults();
+        if (raw == null) return defaults;
+        return new AppConfig.DeliverySettings(
+                bounded("notifications.delivery.batchSize", raw.batchSize(), defaults.batchSize(), 1, Integer.MAX_VALUE),
+                telegramSettings(raw.telegram()), emailSettings(raw.email(), providers));
+    }
+
+    private static AppConfig.TelegramSettings telegramSettings(JsonNode raw) {
+        var defaults = AppConfig.TelegramSettings.defaults();
+        if (!channelEnabled(raw)) return defaults;
+        return new AppConfig.TelegramSettings(true, text(raw, "botToken", defaults.botToken()), strings(raw, "chatIds"),
+                text(raw, "apiBase", defaults.apiBase()), integer(raw, "timeoutSeconds", defaults.timeoutSeconds()));
+    }
+
+    private static AppConfig.EmailSettings emailSettings(JsonNode raw, Map<String, JsonNode> providers) {
+        var defaults = AppConfig.EmailSettings.defaults();
+        if (!channelEnabled(raw)) return defaults;
+        JsonNode profile = null;
+        boolean providerValid = true;
+        JsonNode provider = raw.get("provider");
+        boolean custom = false;
+        if (provider != null && !provider.isNull()) {
+            String name = provider.isTextual() ? provider.textValue().strip() : "";
+            custom = "custom".equalsIgnoreCase(name);
+            if (!custom) {
+                profile = providers == null || name.isEmpty() ? null : providers.get(name);
+                providerValid = profile != null && profile.isObject();
+            }
+        }
+        String smtpHost = profile == null ? defaults.smtpHost() : text(profile, "smtpHost", defaults.smtpHost());
+        int smtpPort = profile == null ? (custom ? 0 : defaults.smtpPort()) : integer(profile, "smtpPort", defaults.smtpPort());
+        String security = profile == null ? defaults.security() : text(profile, "security", defaults.security());
+        return new AppConfig.EmailSettings(true,
+                text(raw, "smtpHost", smtpHost), integer(raw, "smtpPort", smtpPort), text(raw, "security", security),
+                text(raw, "username", defaults.username()), text(raw, "password", defaults.password()),
+                text(raw, "from", defaults.from()), strings(raw, "to"), text(raw, "subjectPrefix", defaults.subjectPrefix()),
+                integer(raw, "timeoutSeconds", defaults.timeoutSeconds()), providerValid);
+    }
+
+    private static boolean channelEnabled(JsonNode value) {
+        if (value == null || value.isNull()) return false;
+        if (!value.isObject()) throw new IllegalArgumentException("notifications.delivery: ожидается объект настроек канала");
+        JsonNode enabled = value.path("enabled");
+        if (enabled.isMissingNode() || enabled.isNull()) return false;
+        if (enabled.isBoolean()) return enabled.booleanValue();
+        if (enabled.isTextual()) {
+            String text = enabled.textValue().strip();
+            if ("true".equalsIgnoreCase(text)) return true;
+            if ("false".equalsIgnoreCase(text)) return false;
+        }
+        throw new IllegalArgumentException("notifications.delivery: enabled должен быть true или false");
+    }
+
+    private static String text(JsonNode raw, String field, String fallback) {
+        JsonNode value = raw.path(field);
+        if (value.isMissingNode() || value.isNull()) return fallback;
+        return value.textValue();
+    }
+
+    private static int integer(JsonNode raw, String field, int fallback) {
+        JsonNode value = raw.path(field);
+        if (value.isMissingNode() || value.isNull()) return fallback;
+        if (value.isIntegralNumber() && value.canConvertToInt()) return value.intValue();
+        if (value.isTextual()) {
+            try {
+                return Integer.parseInt(value.textValue().strip());
+            } catch (NumberFormatException ignored) {
+                // Неверный тип или диапазон делает канал недоступным.
+            }
+        }
+        return 0;
+    }
+
+    private static List<String> strings(JsonNode raw, String field) {
+        JsonNode value = raw.path(field);
+        if (!value.isArray()) return List.of();
+        var values = new ArrayList<String>();
+        value.forEach(item -> values.add(item.textValue()));
+        return values;
     }
 
     private static int bounded(String field, Integer value, int fallback, int min, int max) {
@@ -227,7 +489,8 @@ public final class ConfigLoader {
     private record RawConfig(String interval, Long intervalMinutes, Boolean runOnStart, List<AppConfig.Query> queries,
                              List<String> levelWords, List<RawSite> sites, RawFilters filters,
                               RawNotifications notifications, String userAgent, RawStorage storage,
-                              List<RawCategory> categories, RawHttp http, RawPolling polling, RawUi ui) { }
+                               List<RawCategory> categories, RawHttp http, RawPolling polling, RawUi ui,
+                               Map<String, JsonNode> emailProviders) { }
     private record RawCategory(String id, String label, List<AppConfig.Query> queries,
                                List<String> includeKeywords, List<String> excludeKeywords) { }
     private record RawSite(String type, Boolean enabled, String url, String area, Integer areaId, Integer maxPages,
@@ -237,6 +500,8 @@ public final class ConfigLoader {
                            Integer maxResponseBytes, Integer hhApiPauseSeconds) { }
     private record RawPolling(Integer concurrency) { }
     private record RawUi(List<Integer> intervalOptionsMinutes, Integer logMaxLines, Integer windowWidth, Integer windowHeight) { }
-    private record RawNotifications(Boolean windowsToast, Integer toastTimeoutSeconds, Integer maxToastTitles, Integer toastMaxLength) { }
+    private record RawNotifications(Boolean windowsToast, Integer toastTimeoutSeconds, Integer maxToastTitles,
+                                    Integer toastMaxLength, RawDelivery delivery) { }
+    private record RawDelivery(Integer batchSize, JsonNode telegram, JsonNode email) { }
     private record RawStorage(String dataDir) { }
 }

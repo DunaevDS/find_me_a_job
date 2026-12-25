@@ -1,22 +1,36 @@
 package com.jobwatcher.config;
 
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.List;
-import java.util.Map;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 public record AppConfig(Duration interval, boolean runOnStart, List<Query> queries, List<String> levelWords,
                         List<Site> sites, Filters filters, boolean windowsToast, String userAgent, Path dataDir,
                         List<Category> categories, HttpSettings http, PollingSettings polling, UiSettings ui,
-                        NotificationSettings notifications) {
+                        NotificationSettings notifications, List<String> loadWarnings) {
     public AppConfig {
         queries = List.copyOf(queries);
         levelWords = List.copyOf(levelWords);
         sites = List.copyOf(sites);
+        loadWarnings = List.copyOf(loadWarnings);
         categories = categories.isEmpty() ? List.of(new Category("java", "Java", queries,
                 filters.includeKeywords(), filters.excludeKeywords())) : List.copyOf(categories);
+    }
+
+    public AppConfig(Duration interval, boolean runOnStart, List<Query> queries, List<String> levelWords,
+                     List<Site> sites, Filters filters, boolean windowsToast, String userAgent, Path dataDir,
+                     List<Category> categories, HttpSettings http, PollingSettings polling, UiSettings ui,
+                     NotificationSettings notifications) {
+        this(interval, runOnStart, queries, levelWords, sites, filters, windowsToast, userAgent, dataDir,
+                categories, http, polling, ui, notifications, List.of());
     }
 
     public AppConfig(Duration interval, boolean runOnStart, List<Query> queries, List<String> levelWords,
@@ -67,7 +81,142 @@ public record AppConfig(Duration interval, boolean runOnStart, List<Query> queri
         }
     }
 
-    public record NotificationSettings(boolean windowsToast, int toastTimeoutSeconds, int maxToastTitles, int toastMaxLength) { }
+    public record NotificationSettings(boolean windowsToast, int toastTimeoutSeconds, int maxToastTitles,
+                                       int toastMaxLength, DeliverySettings delivery) {
+        public NotificationSettings {
+            if (delivery == null) delivery = DeliverySettings.defaults();
+        }
+
+        public NotificationSettings(boolean windowsToast, int toastTimeoutSeconds, int maxToastTitles, int toastMaxLength) {
+            this(windowsToast, toastTimeoutSeconds, maxToastTitles, toastMaxLength, DeliverySettings.defaults());
+        }
+    }
+
+    public record DeliverySettings(int batchSize, TelegramSettings telegram, EmailSettings email) {
+        public DeliverySettings {
+            if (telegram == null) telegram = TelegramSettings.defaults();
+            if (email == null) email = EmailSettings.defaults();
+        }
+
+        public static DeliverySettings defaults() {
+            return new DeliverySettings(20, TelegramSettings.defaults(), EmailSettings.defaults());
+        }
+
+        public Map<String, String> channelLabels() {
+            var labels = new LinkedHashMap<String, String>();
+            if (telegram.available()) labels.put("telegram", "Telegram");
+            if (email.available()) labels.put("email", "Email");
+            return Collections.unmodifiableMap(labels);
+        }
+
+        public List<String> warnings() {
+            var warnings = new ArrayList<String>();
+            if (telegram.enabled() && !telegram.available()) warnings.add(warning("telegram", telegram.invalidField()));
+            if (email.enabled() && !email.available()) warnings.add(warning("email", email.invalidField()));
+            return List.copyOf(warnings);
+        }
+
+        private static String warning(String channel, String field) {
+            return "Канал " + channel + " недоступен: проверьте notifications.delivery." + channel + "." + field;
+        }
+    }
+
+    public record TelegramSettings(boolean enabled, String botToken, List<String> chatIds, String apiBase,
+                                   int timeoutSeconds) {
+        private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_:-]+");
+
+        public TelegramSettings {
+            chatIds = immutableList(chatIds);
+            chatIds = chatIds.stream().filter(id -> id != null && !id.isBlank()).map(String::strip).toList();
+        }
+
+        public static TelegramSettings defaults() {
+            return new TelegramSettings(false, "", List.of(), "https://api.telegram.org", 15);
+        }
+
+        public boolean available() { return enabled && invalidField() == null; }
+
+        private String invalidField() {
+            if (botToken == null || !TOKEN.matcher(botToken).matches()) return "botToken";
+            if (chatIds.isEmpty() || chatIds.stream().anyMatch(id -> !requiredText(id))) return "chatIds";
+            if (!requiredText(apiBase)) return "apiBase";
+            try {
+                URI uri = URI.create(apiBase);
+                if (uri.getHost() == null || !("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                        || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) return "apiBase";
+            } catch (IllegalArgumentException ex) {
+                return "apiBase";
+            }
+            return validDeliveryTimeout(timeoutSeconds) ? null : "timeoutSeconds";
+        }
+
+        @Override
+        public String toString() { return "TelegramSettings[enabled=" + enabled + "]"; }
+    }
+
+    public record EmailSettings(boolean enabled, String smtpHost, int smtpPort, String security, String username,
+                                String password, String from, List<String> to, String subjectPrefix, int timeoutSeconds,
+                                boolean providerValid) {
+        private static final Set<String> SECURITY_MODES = Set.of("STARTTLS", "SSL", "NONE");
+        private static final Pattern ADDRESS = Pattern.compile("[^\\s@,;<>]+@[^\\s@,;<>]+");
+
+        public EmailSettings {
+            if (security != null) security = security.strip().toUpperCase(Locale.ROOT);
+            to = immutableList(to);
+        }
+
+        public EmailSettings(boolean enabled, String smtpHost, int smtpPort, String security, String username,
+                             String password, String from, List<String> to, String subjectPrefix, int timeoutSeconds) {
+            this(enabled, smtpHost, smtpPort, security, username, password, from, to, subjectPrefix, timeoutSeconds, true);
+        }
+
+        public static EmailSettings defaults() {
+            return new EmailSettings(false, "", 465, "SSL", "", "", "", List.of(), "JobWatcher", 20);
+        }
+
+        public boolean available() { return enabled && invalidField() == null; }
+
+        private String invalidField() {
+            if (!providerValid) return "provider";
+            if (!requiredText(smtpHost) || !validSmtpHost(smtpHost)) return "smtpHost";
+            if (smtpPort < 1 || smtpPort > 65535) return "smtpPort";
+            if (security == null || !SECURITY_MODES.contains(security)) return "security";
+            if (!requiredText(username)) return "username";
+            if (!requiredText(password)) return "password";
+            if (!validAddress(from)) return "from";
+            if (to.isEmpty() || to.stream().anyMatch(address -> !validAddress(address))) return "to";
+            if (!safeText(subjectPrefix)) return "subjectPrefix";
+            return validDeliveryTimeout(timeoutSeconds) ? null : "timeoutSeconds";
+        }
+
+        private static boolean validSmtpHost(String host) {
+            try {
+                return host.equalsIgnoreCase(URI.create("smtp://" + host).getHost());
+            } catch (IllegalArgumentException ex) {
+                return false;
+            }
+        }
+
+        private static boolean validAddress(String address) {
+            return requiredText(address) && ADDRESS.matcher(address).matches();
+        }
+
+        @Override
+        public String toString() { return "EmailSettings[enabled=" + enabled + "]"; }
+    }
+
+    private static boolean validDeliveryTimeout(int seconds) { return seconds >= 1 && seconds <= 300; }
+
+    private static boolean safeText(String value) {
+        return value != null && value.codePoints().noneMatch(Character::isISOControl);
+    }
+
+    private static boolean requiredText(String value) { return safeText(value) && !value.isBlank(); }
+
+    private static List<String> immutableList(List<String> value) {
+        // null в массиве — ошибка только канала, не всего конфига.
+        return value == null ? List.of() : Collections.unmodifiableList(new ArrayList<>(value));
+    }
 
     public record Site(String type, boolean enabled, String url, String area, Integer areaId, int maxPages,
                        String region, String city, Integer timeoutSeconds, Path templatesDir, boolean maxPagesConfigured) {

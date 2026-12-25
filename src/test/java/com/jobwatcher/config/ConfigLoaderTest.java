@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -598,6 +599,103 @@ class ConfigLoaderTest {
         assertEquals(AppConfig.UiSettings.defaults(), defaults.ui());
         assertEquals(new AppConfig.NotificationSettings(true, 8, 3, 200), defaults.notifications());
         assertTrue(defaults.windowsToast());
+        var delivery = defaults.notifications().delivery();
+        assertEquals(20, delivery.batchSize());
+        assertEquals(15, delivery.telegram().timeoutSeconds());
+        assertEquals("https://api.telegram.org", delivery.telegram().apiBase());
+        assertEquals(20, delivery.email().timeoutSeconds());
+        assertEquals(465, delivery.email().smtpPort());
+        assertEquals("SSL", delivery.email().security());
+        assertTrue(delivery.channelLabels().isEmpty());
+        assertTrue(delivery.warnings().isEmpty());
+    }
+
+    @Test
+    void loadExpandsEnvironmentRecursivelyInStringsAndArraysWithoutLeakingSecrets() throws IOException {
+        Path config = tempDir.resolve("delivery.json");
+        Files.writeString(config, """
+                {"filters":{"excludeCompanies":["before${MISSING}after"]},"notifications":{"delivery":{
+                  "batchSize":"${BATCH}",
+                  "telegram":{"enabled":true,"botToken":"${TOKEN}","chatIds":[" ","${CHAT}","${MISSING}"]},
+                  "email":{"enabled":true,"smtpHost":"smtp.example.org","security":" startTls ",
+                           "username":"private-user","password":"${PASSWORD}","from":"sender@example.org",
+                           "to":["${env:TO}"],"subjectPrefix":"Vacancies ${SUFFIX}"}
+                }}}
+                """, StandardCharsets.UTF_8);
+        var env = Map.of("BATCH", "25", "TOKEN", "123:private-token",
+                "CHAT", "  -10042 ", "PASSWORD", "secret\\$\" ${SUFFIX}", "TO", "recipient@example.org",
+                "SUFFIX", "Java");
+
+        AppConfig loaded = ConfigLoader.load(config, env::get);
+        var delivery = loaded.notifications().delivery();
+        assertEquals(25, delivery.batchSize());
+        assertEquals(Map.of("telegram", "Telegram", "email", "Email"), delivery.channelLabels());
+        assertTrue(delivery.warnings().isEmpty());
+        assertEquals(env.get("TOKEN"), delivery.telegram().botToken());
+        assertEquals(List.of("-10042"), delivery.telegram().chatIds());
+        assertEquals(env.get("PASSWORD"), delivery.email().password());
+        assertEquals("STARTTLS", delivery.email().security());
+        assertEquals("Vacancies Java", delivery.email().subjectPrefix());
+        assertEquals(List.of("recipient@example.org"), delivery.email().to());
+        assertEquals(List.of("beforeafter"), loaded.filters().excludeCompanies());
+        assertFalse(loaded.toString().contains(env.get("TOKEN")));
+        assertFalse(loaded.toString().contains(env.get("PASSWORD")));
+        assertFalse(loaded.toString().contains("private-user"));
+    }
+
+    @Test
+    void unavailableEnabledChannelsWarnWithoutBreakingOtherChannelsOrToast() throws IOException {
+        Path config = tempDir.resolve("bad-delivery.json");
+        Files.writeString(config, """
+                {"notifications":{"delivery":{
+                  "telegram":{"enabled":true,"botToken":"${TOKEN}","chatIds":["42"]},
+                  "email":{"enabled":true,"smtpHost":"smtp.example.org","username":"user",
+                           "from":"sender@example.org","to":["recipient@example.org"]}
+                }}}
+                """, StandardCharsets.UTF_8);
+
+        AppConfig loaded = ConfigLoader.load(config, Map.of("TOKEN", "123:private-token")::get);
+        assertTrue(loaded.windowsToast());
+        var delivery = loaded.notifications().delivery();
+        assertEquals(Map.of("telegram", "Telegram"), delivery.channelLabels());
+        assertTrue(delivery.email().enabled());
+        assertFalse(delivery.email().available());
+        assertEquals(1, delivery.warnings().size());
+        assertTrue(delivery.warnings().getFirst().contains("email.password"));
+
+        var missing = ConfigLoader.load(config, name -> null)
+                .notifications().delivery();
+        assertTrue(missing.channelLabels().isEmpty());
+        assertEquals(2, missing.warnings().size());
+        assertTrue(missing.warnings().getFirst().contains("telegram.botToken"));
+        assertFalse(missing.warnings().toString().contains("${"));
+    }
+
+    @Test
+    void loadDoesNotExposeExpandedSecretsInConfigExceptions() throws IOException {
+        Path config = tempDir.resolve("secret.json");
+        Files.writeString(config, """
+                {"intervalMinutes":"${PRIVATE}","sites":[{"type":"hh","url":"${PRIVATE}"}]}
+                """, StandardCharsets.UTF_8);
+        var env = Map.of("PRIVATE", "secret to redact");
+
+        IOException mapping = assertThrows(IOException.class, () -> ConfigLoader.load(config, env::get));
+        assertFalse(mapping.getMessage().contains(env.get("PRIVATE")));
+        assertNull(mapping.getCause());
+
+        Files.writeString(config, """
+                {"sites":[{"type":"hh","url":"${PRIVATE}"}]}
+                """, StandardCharsets.UTF_8);
+        IOException validation = assertThrows(IOException.class, () -> ConfigLoader.load(config, env::get));
+        assertFalse(validation.getMessage().contains(env.get("PRIVATE")));
+        assertNull(validation.getCause());
+
+        Files.writeString(config, """
+                {"sites":[{"type":"hh","url":"https://literal secret.example"}]}
+                """, StandardCharsets.UTF_8);
+        IOException literal = assertThrows(IOException.class, () -> ConfigLoader.load(config, name -> null));
+        assertFalse(literal.getMessage().contains("literal secret"));
+        assertNull(literal.getCause());
     }
 
     @Test
